@@ -321,7 +321,11 @@ class ShareService : Service() {
             )
             .build()
 
-        http.newCall(request).execute().use { }
+        http.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Scan result rejected by server: HTTP ${response.code}")
+            }
+        }
     }
 
     private fun scanPhoneStorage(): Pair<JSONArray, JSONArray> {
@@ -450,55 +454,63 @@ class ShareService : Service() {
         token: String,
         command: JSONObject
     ) {
-
-        val requestedPath = command.optString("path")
-
-        val file = try {
-            File(requestedPath).canonicalFile
-        } catch (_: Exception) {
-            return
-        }
-
-        val root = Environment
-            .getExternalStorageDirectory()
-            .canonicalFile
-
-        val rootPrefix = root.path + File.separator
-
-        if (
-            !file.isFile ||
-            !file.path.startsWith(rootPrefix) ||
-            !file.canRead()
-        ) {
-            return
-        }
-
-        val body = MultipartBody.Builder()
-            .setType(MultipartBody.FORM)
-            .addFormDataPart(
-                "file",
-                file.name,
-                file.asRequestBody(
-                    "application/octet-stream".toMediaType()
-                )
-            )
-            .build()
-
-        val request = Request.Builder()
-            .url(
-                "$server/api/phone/transfers/${command.optString("id")}/file"
-            )
-            .header("Authorization", "Bearer $token")
-            .post(body)
-            .build()
-
+        val commandId = command.optString("id")
         try {
+            val requestedPath = command.optString("path")
+            val file = File(requestedPath).canonicalFile
+            val root = Environment.getExternalStorageDirectory().canonicalFile
+            val rootPrefix = root.path + File.separator
 
-            http.newCall(request).execute().use { response ->
-                // Response is consumed after upload.
+            if (!file.isFile || !file.path.startsWith(rootPrefix) || !file.canRead()) {
+                throw IOException("Requested file is missing, unreadable, or outside permitted storage")
             }
 
-        } finally {
+            val body = MultipartBody.Builder()
+                .setType(MultipartBody.FORM)
+                .addFormDataPart(
+                    "file", file.name,
+                    file.asRequestBody("application/octet-stream".toMediaType())
+                )
+                .build()
+
+            val request = Request.Builder()
+                .url("$server/api/phone/transfers/$commandId/file")
+                .header("Authorization", "Bearer $token")
+                .post(body)
+                .build()
+
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("Transfer upload rejected by server: HTTP ${response.code}")
+                }
+            }
+        } catch (error: Exception) {
+            android.util.Log.e("PhoneLink", "Transfer failed id=$commandId", error)
+            reportTransferFailure(server, token, commandId, error.message ?: "transfer_failed")
+        }
+    }
+
+    private fun reportTransferFailure(
+        server: String,
+        token: String,
+        commandId: String,
+        message: String
+    ) {
+        if (commandId.isBlank()) return
+        try {
+            val payload = JSONObject().put("error", message.take(500))
+            val request = Request.Builder()
+                .url("$server/api/phone/transfers/$commandId/failure")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    android.util.Log.e("PhoneLink", "Could not report transfer failure: HTTP ${response.code}")
+                }
+            }
+        } catch (reportError: Exception) {
+            android.util.Log.e("PhoneLink", "Could not report transfer failure id=$commandId", reportError)
         }
     }
 

@@ -11,7 +11,7 @@ DEFAULT_SERVER = "https://1010.gerdoo.app"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "AlzahraStudent"
 CONFIG = APP_DIR / "student.json"
 OUTBOX = APP_DIR / "outbox.json"
-WORKER_MUTEX = "Global\\\\AlzahraStudentBackgroundWorker"
+WORKER_MUTEX = r"Global\AlzahraStudentBackgroundWorker"
 MAX_FILES, MAX_FOLDERS = 20000, 50000
 SCAN_CACHE_SECONDS = 30
 
@@ -192,13 +192,15 @@ class StudentApp:
 
     def check_connection(self):
         try:
-            r=self.api("GET","/api/phone/commands")
-            if r.status_code == 401:
-                raise RuntimeError("دستگاه در سرور تأیید نشده یا توکن آن معتبر نیست.")
+            # /health is read-only. Never use /api/phone/commands here:
+            # that endpoint consumes pending commands and is reserved for the worker.
+            r=self.session.get(DEFAULT_SERVER.rstrip("/") + "/health", timeout=(10, 20))
             r.raise_for_status()
-            self.events.put(("status","اتصال به سرور برقرار است؛ آماده ارسال اسناد."))
+            if not r.json().get("ok"):
+                raise RuntimeError("سرور آماده نیست.")
+            self.events.put(("status","ارتباط شبکه با سرور برقرار است؛ پردازش پس‌زمینه مسئول دریافت فرمان‌هاست."))
         except Exception as e:
-            self.events.put(("status",f"اتصال به سرور برقرار نشد: {e}"))
+            self.events.put(("status",f"ارتباط با سرور برقرار نشد: {e}"))
 
     def scan_all(self,force=False):
         now=time.time()
@@ -249,17 +251,9 @@ class StudentApp:
         except Exception as e: self.events.put(("error",f"خطا در اسکن: {e}"))
 
     def command_loop(self):
-        while not self.stop_event.is_set():
-            try:
-                r=self.api("GET","/api/phone/commands")
-                if r.status_code == 401:
-                    self.events.put(("status","دستگاه در سرور تأیید نشده یا توکن آن معتبر نیست."))
-                else:
-                    r.raise_for_status()
-                    self.events.put(("status","اتصال به سرور برقرار است؛ آماده ارسال اسناد."))
-            except Exception as e:
-                self.events.put(("status",f"اتصال قطع است؛ تلاش مجدد خودکار: {e}"))
-            self.stop_event.wait(10)
+        # Deliberately disabled: the detached background worker is the sole
+        # consumer of /api/phone/commands. A second poller would steal commands.
+        return
 
     def handle_list(self,cmd):
         files,folders,_=self.scan_all()
@@ -286,9 +280,8 @@ class StudentApp:
             self.events.put(("status",f"انتقال فایل انجام نشد: {e}"))
 
     def start_worker(self):
-        if self.worker and self.worker.is_alive(): return
-        self.stop_event.clear()
-        self.worker=threading.Thread(target=self.command_loop,daemon=True); self.worker.start()
+        # Command polling is owned exclusively by the detached background worker.
+        self.ensure_background_worker()
 
     def toggle_worker(self):
         if self.stop_event.is_set():
@@ -325,56 +318,194 @@ class StudentApp:
         self.stop_event.set()
         self.root.destroy()
 
+
+def background_scan():
+    """Create the file/folder inventory expected by the existing server API."""
+    files, folders = [], []
+    if os.name != "nt":
+        roots = [Path.home()]
+    else:
+        roots = []
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+        for i in range(26):
+            if mask & (1 << i):
+                root = f"{chr(65+i)}:\\"
+                kind = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
+                if kind in (2, 3, 6):
+                    roots.append(Path(root))
+    for drive in roots:
+        for current, dirs, names in os.walk(drive, topdown=True, followlinks=False):
+            kept = []
+            for name in dirs:
+                p = Path(current) / name
+                try:
+                    if p.is_symlink():
+                        continue
+                    folders.append({"path": str(p), "name": name})
+                    kept.append(name)
+                except OSError:
+                    pass
+                if len(folders) >= MAX_FOLDERS:
+                    break
+            dirs[:] = kept
+            for name in names:
+                p = Path(current) / name
+                try:
+                    if p.is_symlink() or not p.is_file():
+                        continue
+                    st = p.stat()
+                    files.append({"path": str(p.resolve()), "name": p.name,
+                                  "size": st.st_size, "modified": int(st.st_mtime * 1000)})
+                except (OSError, PermissionError, RuntimeError):
+                    pass
+                if len(files) >= MAX_FILES:
+                    break
+            if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
+                break
+        if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
+            break
+    return files, folders
+
+
+def process_server_command(session, token, command):
+    headers = {"Authorization": "Bearer " + token}
+    kind = str(command.get("type", "")).lower()
+    command_id = str(command.get("id", ""))
+    if not command_id:
+        return
+    if kind == "list":
+        files, folders = background_scan()
+        response = session.post(
+            DEFAULT_SERVER.rstrip("/") + f"/api/phone/commands/{command_id}/result",
+            headers=headers, json={"files": files, "folders": folders}, timeout=(20, 300))
+        response.raise_for_status()
+        return
+    if kind == "transfer":
+        raw_path = str(command.get("path", ""))
+        target = Path(raw_path)
+        if not target.is_file():
+            raise FileNotFoundError("درخواست انتقال به فایلی اشاره می‌کند که دیگر در دسترس نیست.")
+        try:
+            with target.open("rb") as stream:
+                response = session.post(
+                    DEFAULT_SERVER.rstrip("/") + f"/api/phone/transfers/{command_id}/file",
+                    headers=headers,
+                    files={"file": (target.name, stream, "application/octet-stream")},
+                    timeout=(20, 300))
+            response.raise_for_status()
+        except Exception as error:
+            try:
+                session.post(
+                    DEFAULT_SERVER.rstrip("/") + f"/api/phone/transfers/{command_id}/failure",
+                    headers=headers, json={"error": str(error)[:500]}, timeout=(15, 30)
+                ).raise_for_status()
+            except Exception:
+                pass
+            raise
+        return
+    raise RuntimeError("فرمان ناشناخته از سرور: " + kind)
+
+
 def run_background_worker():
-    """Process durable queued uploads; survives GUI closure and resumes at next logon."""
+    """Persistent worker: handles admin commands and queued student uploads."""
     import time, json, os, ctypes
     from pathlib import Path
     if os.name == "nt":
-        kernel32=ctypes.windll.kernel32
-        mutex=kernel32.CreateMutexW(None,False,WORKER_MUTEX)
-        if kernel32.GetLastError()==183:  # ERROR_ALREADY_EXISTS
+        kernel32 = ctypes.windll.kernel32
+        mutex = kernel32.CreateMutexW(None, False, WORKER_MUTEX)
+        if kernel32.GetLastError() == 183:
             return
-    session=requests.Session()
-    session.trust_env=False
-    APP_DIR.mkdir(parents=True,exist_ok=True)
+
+    session = requests.Session()
+    session.trust_env = False
+    APP_DIR.mkdir(parents=True, exist_ok=True)
+    next_command_poll = 0
+
     while True:
         try:
-            cfg=load_config()
-            token=cfg.get("token")
+            cfg = load_config()
+            token = cfg.get("token")
             if not token:
-                time.sleep(10); continue
+                time.sleep(10)
+                continue
+            headers = {"Authorization": "Bearer " + token}
+
+            # 1) Poll commands created by the administrator.
+            now = time.time()
+            if now >= next_command_poll:
+                try:
+                    response = session.get(
+                        DEFAULT_SERVER.rstrip("/") + "/api/phone/commands",
+                        headers=headers, timeout=(15, 45))
+                    if response.status_code == 401:
+                        raise RuntimeError("توکن دستگاه در سرور معتبر یا تأییدشده نیست.")
+                    response.raise_for_status()
+                    commands = response.json()
+                    if not isinstance(commands, list):
+                        raise RuntimeError("پاسخ فهرست فرمان‌های سرور نامعتبر است.")
+                    for command in commands:
+                        try:
+                            process_server_command(session, token, command)
+                        except Exception as command_error:
+                            # Server retries delivered commands after its lease expires.
+                            # Keep a local log for diagnosis without exposing credentials.
+                            log_path = APP_DIR / "worker.log"
+                            with log_path.open("a", encoding="utf-8") as log:
+                                log.write("{} command={} error={}\\n".format(
+                                    time.strftime("%Y-%m-%d %H:%M:%S"),
+                                    command.get("id", "?"), str(command_error)[:500]))
+                except Exception as poll_error:
+                    log_path = APP_DIR / "worker.log"
+                    with log_path.open("a", encoding="utf-8") as log:
+                        log.write("{} poll error={}\\n".format(
+                            time.strftime("%Y-%m-%d %H:%M:%S"), str(poll_error)[:500]))
+                next_command_poll = time.time() + 5
+
+            # 2) Process documents explicitly selected by the student.
             try:
-                jobs=json.loads(OUTBOX.read_text(encoding="utf-8"))
-                if not isinstance(jobs,list): jobs=[]
+                jobs = json.loads(OUTBOX.read_text(encoding="utf-8"))
+                if not isinstance(jobs, list):
+                    jobs = []
             except Exception:
-                jobs=[]
-            if not jobs:
-                time.sleep(5); continue
-            now=int(time.time())
-            job=next((j for j in jobs if int(j.get("next_try",0))<=now),None)
-            if job is None:
-                time.sleep(5); continue
-            path=Path(job.get("path",""))
+                jobs = []
+
+            now = int(time.time())
+            job = next((j for j in jobs if int(j.get("next_try", 0)) <= now), None)
+            if job is not None:
+                path = Path(job.get("path", ""))
+                try:
+                    if not path.is_file():
+                        raise FileNotFoundError("فایل انتخاب‌شده دیگر در مسیر ذخیره‌شده وجود ندارد.")
+                    with path.open("rb") as stream:
+                        response = session.post(
+                            DEFAULT_SERVER.rstrip("/") + "/api/phone/upload",
+                            headers=headers,
+                            files={"file": (path.name, stream, "application/octet-stream")},
+                            timeout=(20, 300))
+                    response.raise_for_status()
+                    jobs = [j for j in jobs if j.get("id") != job.get("id")]
+                    OUTBOX.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    with (APP_DIR / "worker.log").open("a", encoding="utf-8") as log:
+                        log.write("{} upload success name={} response={}\\n".format(
+                            time.strftime("%Y-%m-%d %H:%M:%S"), path.name, response.text[:300]))
+                except Exception as upload_error:
+                    job["attempts"] = int(job.get("attempts", 0)) + 1
+                    delay = min(3600, 15 * (2 ** min(job["attempts"], 8)))
+                    job["next_try"] = int(time.time()) + delay
+                    job["last_error"] = str(upload_error)[:500]
+                    OUTBOX.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    with (APP_DIR / "worker.log").open("a", encoding="utf-8") as log:
+                        log.write("{} upload failed name={} error={}\\n".format(
+                            time.strftime("%Y-%m-%d %H:%M:%S"), path.name, str(upload_error)[:500]))
+
+            time.sleep(2)
+        except Exception as fatal_error:
             try:
-                if not path.is_file():
-                    raise FileNotFoundError("فایل در مسیر ذخیره‌شده پیدا نشد.")
-                headers={"Authorization":"Bearer "+token}
-                with path.open("rb") as stream:
-                    response=session.post(DEFAULT_SERVER.rstrip("/")+"/api/phone/upload",
-                        headers=headers,files={"file":(path.name,stream,"application/octet-stream")},
-                        timeout=(20,300))
-                if not response.ok:
-                    raise RuntimeError("HTTP {}: {}".format(response.status_code,response.text[:250]))
-                jobs=[j for j in jobs if j.get("id")!=job.get("id")]
-                OUTBOX.write_text(json.dumps(jobs,ensure_ascii=False,indent=2),encoding="utf-8")
-            except Exception as exc:
-                job["attempts"]=int(job.get("attempts",0))+1
-                delay=min(3600,15*(2**min(job["attempts"],8)))
-                job["next_try"]=int(time.time())+delay
-                job["last_error"]=str(exc)[:500]
-                OUTBOX.write_text(json.dumps(jobs,ensure_ascii=False,indent=2),encoding="utf-8")
-                time.sleep(5)
-        except Exception:
+                with (APP_DIR / "worker.log").open("a", encoding="utf-8") as log:
+                    log.write("{} worker error={}\\n".format(
+                        time.strftime("%Y-%m-%d %H:%M:%S"), str(fatal_error)[:500]))
+            except Exception:
+                pass
             time.sleep(10)
 
 if __name__=="__main__":

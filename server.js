@@ -569,6 +569,29 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
   }
 });
 
+app.post('/api/phone/transfers/:id/failure', phone, (req, res) => {
+  try {
+    const command = commands.get(req.params.id);
+    const transfer = transfers.get(req.params.id);
+    if (!command || !transfer || command.deviceId !== req.device.deviceId ||
+        command.type !== 'transfer' || ['complete', 'cancelled'].includes(command.status)) {
+      return res.status(404).json({ error: 'not_found' });
+    }
+    const message = String(req.body?.error || 'phone_transfer_failed').slice(0, 500);
+    command.error = message;
+    command.lastErrorAt = Date.now();
+    transfer.error = message;
+    transfer.lastErrorAt = Date.now();
+    // Leave the command delivered/transfer processing. The existing five-minute
+    // lease will requeue it, with a bounded retry count, avoiding tight retry loops.
+    markDirty();
+    console.warn(`[transfer] device reported failure id=${command.id}: ${message}`);
+    res.json({ ok: true, retry: true });
+  } catch (e) {
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
 app.post('/api/phone/transfers/:id/file', phone, upload.single('file'), (req, res) => {
   try {
     const command = commands.get(req.params.id);
