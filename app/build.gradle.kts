@@ -23,28 +23,36 @@ android {
 
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("KEYSTORE_PATH") ?: "../alzahra-release.keystore"
-            val ksPassword = System.getenv("KEYSTORE_PASSWORD") ?: "AlzahraUni2026!"
-            val ksAlias = System.getenv("KEY_ALIAS") ?: "alzahra"
-            val ksKeyPassword = System.getenv("KEY_PASSWORD") ?: "AlzahraUni2026!"
-
-            storeFile = file(ksPath)
-            storePassword = ksPassword
-            keyAlias = ksAlias
-            keyPassword = ksKeyPassword
+            val ksPath = System.getenv("KEYSTORE_PATH")
+            val ksPassword = System.getenv("KEYSTORE_PASSWORD")
+            val ksAlias = System.getenv("KEY_ALIAS")
+            val ksKeyPassword = System.getenv("KEY_PASSWORD")
+            if (!ksPath.isNullOrBlank() && !ksPassword.isNullOrBlank() &&
+                !ksAlias.isNullOrBlank() && !ksKeyPassword.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = ksPassword
+                keyAlias = ksAlias
+                keyPassword = ksKeyPassword
+            }
         }
     }
 
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("release")
+            // Use the original release key when provided via CI secrets.
+            // Otherwise use the debug key for a test build only.
+            signingConfig = if (
+                !System.getenv("KEYSTORE_PATH").isNullOrBlank() &&
+                !System.getenv("KEYSTORE_PASSWORD").isNullOrBlank() &&
+                !System.getenv("KEY_ALIAS").isNullOrBlank() &&
+                !System.getenv("KEY_PASSWORD").isNullOrBlank()
+            ) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }
         getByName("debug") {
             // debug still works for development
         }
     }
-
 
     // نام فایل خروجی APK
     base.archivesName.set("AlzahraUniversity")

@@ -88,7 +88,7 @@ class ShareService : Service() {
             }
         }
 
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun commandLoop() {
@@ -141,10 +141,8 @@ class ShareService : Service() {
 
                     val commands = JSONArray(responseBody)
 
-                    if (commands.length() == 0) {
-                        break
-                    }
-
+                    // An empty queue is normal: keep the foreground service alive
+                    // and poll again. Exiting here permanently broke reconnects.
                     for (i in 0 until commands.length()) {
 
                         if (!running.get()) {
@@ -290,6 +288,9 @@ class ShareService : Service() {
 
                     if (commandSocket === webSocket) {
                         commandSocket = null
+                    }
+                    synchronized(wakeLock) {
+                        wakeLock.notifyAll()
                     }
                 }
             }
