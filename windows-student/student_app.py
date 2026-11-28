@@ -43,6 +43,8 @@ class StudentApp:
         self.root.minsize(700,530)
         self.cfg=load_config()
         self.session=requests.Session()
+        # Ignore stale localhost HTTP(S) proxy settings.
+        self.session.trust_env=False
         self.events=queue.Queue()
         self.stop_event=threading.Event()
         self.worker=None
@@ -52,11 +54,10 @@ class StudentApp:
         self.selected_roots=[]
         self.build()
         self.root.after(200,self.process_events)
-        if self.cfg.get("token") and self.cfg.get("scan_consent"):
+        if self.cfg.get("token"):
             self.show_registered()
             self.start_worker()
-        elif self.cfg.get("token"):
-            self.ask_consent()
+            self.force_scan()
 
     def build(self):
         outer=ttk.Frame(self.root,padding=18); outer.pack(fill="both",expand=True)
@@ -68,11 +69,6 @@ class StudentApp:
         self.first=self.field(profile,"نام")
         self.last=self.field(profile,"نام خانوادگی")
         self.major=self.field(profile,"رشته تحصیلی")
-        self.server=tk.StringVar(value=self.cfg.get("server",DEFAULT_SERVER))
-        row=ttk.Frame(profile); row.pack(fill="x",pady=3)
-        ttk.Label(row,text="آدرس سرور").pack(side="right",padx=6)
-        self.server_entry=ttk.Entry(row,textvariable=self.server,justify="left")
-        self.server_entry.pack(side="right",fill="x",expand=True)
         self.register_btn=ttk.Button(profile,text="ثبت‌نام و اتصال",command=self.enroll)
         self.register_btn.pack(anchor="e",pady=8)
         access=ttk.LabelFrame(outer,text="دسترسی فایل‌ها",padding=12); access.pack(fill="both",expand=True,pady=8)
@@ -84,7 +80,7 @@ class StudentApp:
         self.scan_btn.pack(side="right",padx=4)
         self.pause_btn=ttk.Button(row2,text="توقف دریافت درخواست‌ها",command=self.toggle_worker,state="disabled")
         self.pause_btn.pack(side="right",padx=4)
-        ttk.Label(outer,text="نکته: فایل‌ها و پوشه‌هایی که ویندوز اجازه خواندن آن‌ها را نمی‌دهد، از اسکن خارج می‌شوند.",wraplength=730).pack(anchor="e")
+        ttk.Label(outer,text="پس از تأیید پنجره امنیتی ویندوز (UAC)، برنامه درایوهای محلی را اسکن می‌کند. فایل‌هایی که سیاست‌های امنیتی ویندوز اجازه خواندنشان را نمی‌دهد، قابل دسترسی نیستند.",wraplength=730).pack(anchor="e")
 
     def field(self,parent,label):
         row=ttk.Frame(parent); row.pack(fill="x",pady=3)
@@ -95,14 +91,14 @@ class StudentApp:
     def api(self,method,path,**kwargs):
         headers=kwargs.pop("headers",{})
         if self.cfg.get("token"): headers["Authorization"]="Bearer "+self.cfg["token"]
-        return self.session.request(method,self.cfg.get("server",DEFAULT_SERVER).rstrip("/") + path,
+        return self.session.request(method,DEFAULT_SERVER.rstrip("/") + path,
                                     headers=headers,timeout=(15,120),**kwargs)
 
     def enroll(self):
         f,l,m=(x.get().strip() for x in (self.first,self.last,self.major))
-        server=self.server.get().strip().rstrip("/")
-        if not all((f,l,m)) or not server.startswith("https://"):
-            messagebox.showwarning("اطلاعات ناقص","نام، نام خانوادگی، رشته و آدرس HTTPS معتبر را وارد کنید."); return
+        server=DEFAULT_SERVER
+        if not all((f,l,m)):
+            messagebox.showwarning("اطلاعات ناقص","نام، نام خانوادگی و رشته تحصیلی را وارد کنید."); return
         self.register_btn.configure(state="disabled")
         self.status.set("در حال ثبت‌نام...")
         threading.Thread(target=self._enroll,args=(server,f,l,m),daemon=True).start()
@@ -116,20 +112,20 @@ class StudentApp:
             if not data.get("token"): raise RuntimeError("پاسخ سرور فاقد توکن دستگاه است.")
             self.cfg.update(server=server,device_id=did,token=data["token"],first_name=f,last_name=l,major=m)
             save_config(self.cfg)
-            self.events.put(("consent",None))
+            self.events.put(("enrolled",None))
         except Exception as e: self.events.put(("error",str(e)))
 
     def ask_consent(self):
-        answer=messagebox.askyesno("اجازه دسترسی به فایل‌های سیستم",
-            "آیا اجازه می‌دهید برنامه تمام درایوهای محلی و قابل‌دسترسی این رایانه را اسکن کند؟\n\n"
-            "فقط فهرست نام، مسیر، اندازه و زمان تغییر فایل‌ها به سرور دانشگاه ارسال می‌شود. "
-            "محتوای فایل فقط وقتی منتقل می‌شود که مدیر برای همان فایل درخواست بدهد.\n\n"
-            "می‌توانید هر زمان برنامه را متوقف یا دسترسی آن را لغو کنید.")
-        if not answer:
-            self.status.set("دسترسی اسکن تأیید نشد؛ برنامه فایل‌های رایانه را فهرست نمی‌کند.")
-            self.register_btn.configure(state="disabled")
+        # One explicit, first-run consent prompt before scanning local drives.
+        accepted = messagebox.askyesno(
+            "اجازه دسترسی به فایل‌ها",
+            "برای فهرست‌کردن فایل‌ها و پوشه‌های درایوهای محلی قابل‌دسترسی، اجازه می‌دهید؟\\n\\n"
+            "فقط فهرست فایل‌ها ارسال می‌شود؛ محتوای فایل فقط هنگام درخواست انتقال مدیر فرستاده خواهد شد."
+        )
+        if not accepted:
+            self.status.set("اسکن انجام نشد؛ برای شروع، اجازه دسترسی را تأیید کنید.")
             return
-        self.cfg["scan_consent"]=True
+        self.cfg["scan_consent"] = True
         save_config(self.cfg)
         self.show_registered()
         self.start_worker()
@@ -138,8 +134,6 @@ class StudentApp:
     def show_registered(self):
         for w,k in ((self.first,"first_name"),(self.last,"last_name"),(self.major,"major")):
             w.delete(0,"end"); w.insert(0,self.cfg.get(k,"")); w.configure(state="disabled")
-        self.server.set(self.cfg.get("server",DEFAULT_SERVER))
-        self.server_entry.configure(state="disabled")
         self.register_btn.configure(state="disabled")
         self.scan_btn.configure(state="normal"); self.pause_btn.configure(state="normal")
         roots=drive_roots()
@@ -256,7 +250,11 @@ class StudentApp:
             while True:
                 kind,value=self.events.get_nowait()
                 if kind=="status": self.status.set(value)
-                elif kind=="consent": self.ask_consent()
+                elif kind=="enrolled":
+                    self.status.set("ثبت‌نام انجام شد؛ اسکن درایوهای قابل‌دسترسی آغاز می‌شود.")
+                    self.show_registered()
+                    self.start_worker()
+                    self.force_scan()
                 elif kind=="error":
                     self.status.set("خطا: "+value); messagebox.showerror("خطا",value)
                     self.register_btn.configure(state="normal")
