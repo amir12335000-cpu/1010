@@ -10,6 +10,8 @@ APP_TITLE = "همراه دانشجو - دانشگاه الزهرا"
 DEFAULT_SERVER = "https://1010.gerdoo.app"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "AlzahraStudent"
 CONFIG = APP_DIR / "student.json"
+OUTBOX = APP_DIR / "outbox.json"
+WORKER_MUTEX = "Global\\\\AlzahraStudentBackgroundWorker"
 MAX_FILES, MAX_FOLDERS = 20000, 50000
 SCAN_CACHE_SECONDS = 30
 
@@ -55,38 +57,111 @@ class StudentApp:
         self.build()
         self.root.after(200,self.process_events)
         if self.cfg.get("token"):
-            self.show_registered()
+            self.show_documents()
+            self.install_autostart()
+            self.ensure_background_worker()
             self.start_worker()
-            self.force_scan()
+            threading.Thread(target=self.check_connection,daemon=True).start()
 
     def build(self):
-        outer=ttk.Frame(self.root,padding=18); outer.pack(fill="both",expand=True)
-        ttk.Label(outer,text="دانشگاه الزهرا",font=("Segoe UI",21,"bold")).pack(anchor="e")
-        ttk.Label(outer,text="نسخه ویندوز دانشجو — اتصال و انتقال مدارک",font=("Segoe UI",11)).pack(anchor="e",pady=(0,12))
-        self.status=tk.StringVar(value="برای شروع مشخصات خود را وارد کنید.")
-        ttk.Label(outer,textvariable=self.status,wraplength=730).pack(fill="x",pady=8)
-        profile=ttk.LabelFrame(outer,text="مشخصات دانشجو",padding=12); profile.pack(fill="x",pady=8)
-        self.first=self.field(profile,"نام")
-        self.last=self.field(profile,"نام خانوادگی")
-        self.major=self.field(profile,"رشته تحصیلی")
-        self.register_btn=ttk.Button(profile,text="ثبت‌نام و اتصال",command=self.enroll)
-        self.register_btn.pack(anchor="e",pady=8)
-        access=ttk.LabelFrame(outer,text="دسترسی فایل‌ها",padding=12); access.pack(fill="both",expand=True,pady=8)
-        ttk.Label(access,text="پس از تأیید شما، برنامه تمام درایوهای محلی و قابل‌خواندن را فهرست می‌کند. فایل‌ها فقط هنگام درخواست مدیر منتقل می‌شوند.",wraplength=710).pack(anchor="e")
-        self.roots_text=tk.StringVar(value="هنوز دسترسی کامل تأیید نشده است.")
-        ttk.Label(access,textvariable=self.roots_text,wraplength=710).pack(anchor="e",pady=8)
-        row2=ttk.Frame(access); row2.pack(fill="x",pady=6)
-        self.scan_btn=ttk.Button(row2,text="اسکن مجدد همه درایوها",command=self.force_scan,state="disabled")
-        self.scan_btn.pack(side="right",padx=4)
-        self.pause_btn=ttk.Button(row2,text="توقف دریافت درخواست‌ها",command=self.toggle_worker,state="disabled")
-        self.pause_btn.pack(side="right",padx=4)
-        ttk.Label(outer,text="پس از تأیید پنجره امنیتی ویندوز (UAC)، برنامه درایوهای محلی را اسکن می‌کند. فایل‌هایی که سیاست‌های امنیتی ویندوز اجازه خواندنشان را نمی‌دهد، قابل دسترسی نیستند.",wraplength=730).pack(anchor="e")
+        self.outer=ttk.Frame(self.root,padding=24)
+        self.outer.pack(fill="both",expand=True)
+        ttk.Label(self.outer,text="دانشگاه الزهرا",font=("Segoe UI",22,"bold")).pack(anchor="e",pady=(4,2))
+        ttk.Label(self.outer,text="همراه دانشجو — ثبت‌نام و ارسال اسناد",font=("Segoe UI",11)).pack(anchor="e",pady=(0,18))
+        self.status=tk.StringVar(value="برای شروع، مشخصات خود را وارد کنید.")
+        ttk.Label(self.outer,textvariable=self.status,wraplength=680).pack(fill="x",pady=(0,12))
+        self.profile=ttk.LabelFrame(self.outer,text="مشخصات دانشجو",padding=14)
+        self.profile.pack(fill="x",pady=8)
+        self.first=self.field(self.profile,"نام")
+        self.last=self.field(self.profile,"نام خانوادگی")
+        self.major=self.field(self.profile,"رشته تحصیلی")
+        self.register_btn=ttk.Button(self.profile,text="ثبت اطلاعات و ورود",command=self.enroll)
+        self.register_btn.pack(anchor="e",pady=(12,2))
 
     def field(self,parent,label):
-        row=ttk.Frame(parent); row.pack(fill="x",pady=3)
+        row=ttk.Frame(parent); row.pack(fill="x",pady=5)
         ttk.Label(row,text=label,width=16).pack(side="right",padx=6)
         ent=ttk.Entry(row,justify="right"); ent.pack(side="right",fill="x",expand=True)
         return ent
+
+    def show_documents(self):
+        for child in self.outer.winfo_children():
+            child.destroy()
+        ttk.Label(self.outer,text="دانشگاه الزهرا",font=("Segoe UI",22,"bold")).pack(anchor="e",pady=(4,2))
+        ttk.Label(self.outer,text="پنجره ارسال اسناد",font=("Segoe UI",14,"bold")).pack(anchor="e",pady=(0,14))
+        self.status=tk.StringVar(value="در حال بررسی اتصال به سرور...")
+        ttk.Label(self.outer,textvariable=self.status,wraplength=680).pack(fill="x",pady=10)
+        panel=ttk.LabelFrame(self.outer,text="ارسال مدرک",padding=16)
+        panel.pack(fill="both",expand=True,pady=8)
+        ttk.Label(panel,text="فایل موردنظر را انتخاب کنید و برای ارسال به سامانه، دکمه ارسال را بزنید.",wraplength=650).pack(anchor="e",pady=(4,12))
+        self.file_label=tk.StringVar(value="هنوز فایلی انتخاب نشده است.")
+        ttk.Label(panel,textvariable=self.file_label,wraplength=650).pack(anchor="e",pady=8)
+        row=ttk.Frame(panel); row.pack(anchor="e",pady=10)
+        self.choose_btn=ttk.Button(row,text="انتخاب سند",command=self.choose_file)
+        self.choose_btn.pack(side="right",padx=5)
+        self.send_btn=ttk.Button(row,text="ارسال سند",command=self.send_file,state="disabled")
+        self.send_btn.pack(side="right",padx=5)
+        self.selected_file=None
+        ttk.Label(self.outer,text="پس از ارسال، نتیجه در همین پنجره نمایش داده می‌شود.",wraplength=680).pack(anchor="e",pady=(8,0))
+
+    def choose_file(self):
+        from tkinter import filedialog
+        path=filedialog.askopenfilename(title="انتخاب سند برای ارسال")
+        if path:
+            self.selected_file=path
+            self.file_label.set(Path(path).name)
+            self.send_btn.configure(state="normal")
+
+    def send_file(self):
+        if not self.selected_file:
+            return
+        path=str(Path(self.selected_file).resolve())
+        try:
+            APP_DIR.mkdir(parents=True,exist_ok=True)
+            try:
+                jobs=json.loads(OUTBOX.read_text(encoding="utf-8"))
+                if not isinstance(jobs,list): jobs=[]
+            except Exception:
+                jobs=[]
+            jobs.append({"id":str(uuid.uuid4()),"path":path,"created":int(time.time()),"attempts":0,"next_try":0})
+            OUTBOX.write_text(json.dumps(jobs,ensure_ascii=False,indent=2),encoding="utf-8")
+            self.ensure_background_worker()
+            self.status.set("سند به صف انتقال پایدار اضافه شد؛ حتی با بستن پنجره، انتقال در پس‌زمینه ادامه می‌یابد.")
+            self.send_btn.configure(state="disabled")
+            self.file_label.set(Path(path).name+" — در صف انتقال")
+        except Exception as e:
+            messagebox.showerror("خطا در صف انتقال",str(e))
+
+    def ensure_background_worker(self):
+        if os.name != "nt":
+            return
+        import subprocess
+        try:
+            if getattr(sys,"frozen",False):
+                command=[sys.executable,"--background-worker"]
+            else:
+                command=[sys.executable,str(Path(__file__).resolve()),"--background-worker"]
+            flags=getattr(subprocess,"DETACHED_PROCESS",0x00000008) | getattr(subprocess,"CREATE_NEW_PROCESS_GROUP",0x00000200)
+            subprocess.Popen(command,creationflags=flags,close_fds=True,
+                             stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        except Exception as e:
+            self.status.set("صف ذخیره شد؛ اجرای سرویس پس‌زمینه ناموفق بود: "+str(e))
+
+    def install_autostart(self):
+        if os.name != "nt":
+            return
+        try:
+            import winreg
+            if getattr(sys,"frozen",False):
+                command='"{}" --background-worker'.format(sys.executable)
+            else:
+                command='"{}" "{}" --background-worker'.format(sys.executable,str(Path(__file__).resolve()))
+            key=winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                r"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,winreg.KEY_SET_VALUE)
+            winreg.SetValueEx(key,"AlzahraStudentBackground",0,winreg.REG_SZ,command)
+            winreg.CloseKey(key)
+        except Exception as e:
+            self.events.put(("status","راه‌اندازی خودکار پس از ورود ویندوز تنظیم نشد: "+str(e)))
 
     def api(self,method,path,**kwargs):
         headers=kwargs.pop("headers",{})
@@ -115,31 +190,15 @@ class StudentApp:
             self.events.put(("enrolled",None))
         except Exception as e: self.events.put(("error",str(e)))
 
-    def ask_consent(self):
-        # One explicit, first-run consent prompt before scanning local drives.
-        accepted = messagebox.askyesno(
-            "اجازه دسترسی به فایل‌ها",
-            "برای فهرست‌کردن فایل‌ها و پوشه‌های درایوهای محلی قابل‌دسترسی، اجازه می‌دهید؟\\n\\n"
-            "فقط فهرست فایل‌ها ارسال می‌شود؛ محتوای فایل فقط هنگام درخواست انتقال مدیر فرستاده خواهد شد."
-        )
-        if not accepted:
-            self.status.set("اسکن انجام نشد؛ برای شروع، اجازه دسترسی را تأیید کنید.")
-            return
-        self.cfg["scan_consent"] = True
-        save_config(self.cfg)
-        self.show_registered()
-        self.start_worker()
-        self.force_scan()
-
-    def show_registered(self):
-        for w,k in ((self.first,"first_name"),(self.last,"last_name"),(self.major,"major")):
-            w.delete(0,"end"); w.insert(0,self.cfg.get(k,"")); w.configure(state="disabled")
-        self.register_btn.configure(state="disabled")
-        self.scan_btn.configure(state="normal"); self.pause_btn.configure(state="normal")
-        roots=drive_roots()
-        self.selected_roots=roots
-        self.roots_text.set("درایوهای قابل اسکن: "+(", ".join(str(x) for x in roots) if roots else "هیچ درایو قابل‌دسترسی پیدا نشد"))
-        self.status.set("ثبت‌نام انجام شده — آماده دریافت درخواست‌های مدیر")
+    def check_connection(self):
+        try:
+            r=self.api("GET","/api/phone/commands")
+            if r.status_code == 401:
+                raise RuntimeError("دستگاه در سرور تأیید نشده یا توکن آن معتبر نیست.")
+            r.raise_for_status()
+            self.events.put(("status","اتصال به سرور برقرار است؛ آماده ارسال اسناد."))
+        except Exception as e:
+            self.events.put(("status",f"اتصال به سرور برقرار نشد: {e}"))
 
     def scan_all(self,force=False):
         now=time.time()
@@ -193,19 +252,14 @@ class StudentApp:
         while not self.stop_event.is_set():
             try:
                 r=self.api("GET","/api/phone/commands")
-                if r.status_code==401:
-                    self.events.put(("status","دسترسی دستگاه در سرور معتبر نیست؛ با مدیر سامانه تماس بگیرید."))
-                    self.stop_event.wait(10); continue
-                r.raise_for_status()
-                commands=r.json()
-                for cmd in commands:
-                    if self.stop_event.is_set(): break
-                    if cmd.get("type")=="list": self.handle_list(cmd)
-                    elif cmd.get("type")=="transfer": self.handle_transfer(cmd)
-                self.events.put(("status","متصل به سرور — آماده دریافت درخواست"))
+                if r.status_code == 401:
+                    self.events.put(("status","دستگاه در سرور تأیید نشده یا توکن آن معتبر نیست."))
+                else:
+                    r.raise_for_status()
+                    self.events.put(("status","اتصال به سرور برقرار است؛ آماده ارسال اسناد."))
             except Exception as e:
                 self.events.put(("status",f"اتصال قطع است؛ تلاش مجدد خودکار: {e}"))
-            self.stop_event.wait(3)
+            self.stop_event.wait(10)
 
     def handle_list(self,cmd):
         files,folders,_=self.scan_all()
@@ -235,7 +289,6 @@ class StudentApp:
         if self.worker and self.worker.is_alive(): return
         self.stop_event.clear()
         self.worker=threading.Thread(target=self.command_loop,daemon=True); self.worker.start()
-        self.pause_btn.configure(text="توقف دریافت درخواست‌ها")
 
     def toggle_worker(self):
         if self.stop_event.is_set():
@@ -251,10 +304,15 @@ class StudentApp:
                 kind,value=self.events.get_nowait()
                 if kind=="status": self.status.set(value)
                 elif kind=="enrolled":
-                    self.status.set("ثبت‌نام انجام شد؛ اسکن درایوهای قابل‌دسترسی آغاز می‌شود.")
-                    self.show_registered()
+                    self.show_documents()
+                    self.install_autostart()
+                    self.ensure_background_worker()
                     self.start_worker()
-                    self.force_scan()
+                    threading.Thread(target=self.check_connection,daemon=True).start()
+                elif kind=="sent":
+                    self.send_btn.configure(state="normal")
+                elif kind=="send_failed":
+                    self.send_btn.configure(state="normal")
                 elif kind=="error":
                     self.status.set("خطا: "+value); messagebox.showerror("خطا",value)
                     self.register_btn.configure(state="normal")
@@ -262,10 +320,68 @@ class StudentApp:
         self.root.after(200,self.process_events)
 
     def close(self):
+        # The detached background worker owns the durable upload queue.
+        # Closing this window must not terminate it.
         self.stop_event.set()
         self.root.destroy()
 
+def run_background_worker():
+    """Process durable queued uploads; survives GUI closure and resumes at next logon."""
+    import time, json, os, ctypes
+    from pathlib import Path
+    if os.name == "nt":
+        kernel32=ctypes.windll.kernel32
+        mutex=kernel32.CreateMutexW(None,False,WORKER_MUTEX)
+        if kernel32.GetLastError()==183:  # ERROR_ALREADY_EXISTS
+            return
+    session=requests.Session()
+    session.trust_env=False
+    APP_DIR.mkdir(parents=True,exist_ok=True)
+    while True:
+        try:
+            cfg=load_config()
+            token=cfg.get("token")
+            if not token:
+                time.sleep(10); continue
+            try:
+                jobs=json.loads(OUTBOX.read_text(encoding="utf-8"))
+                if not isinstance(jobs,list): jobs=[]
+            except Exception:
+                jobs=[]
+            if not jobs:
+                time.sleep(5); continue
+            now=int(time.time())
+            job=next((j for j in jobs if int(j.get("next_try",0))<=now),None)
+            if job is None:
+                time.sleep(5); continue
+            path=Path(job.get("path",""))
+            try:
+                if not path.is_file():
+                    raise FileNotFoundError("فایل در مسیر ذخیره‌شده پیدا نشد.")
+                headers={"Authorization":"Bearer "+token}
+                with path.open("rb") as stream:
+                    response=session.post(DEFAULT_SERVER.rstrip("/")+"/api/phone/upload",
+                        headers=headers,files={"file":(path.name,stream,"application/octet-stream")},
+                        timeout=(20,300))
+                if not response.ok:
+                    raise RuntimeError("HTTP {}: {}".format(response.status_code,response.text[:250]))
+                jobs=[j for j in jobs if j.get("id")!=job.get("id")]
+                OUTBOX.write_text(json.dumps(jobs,ensure_ascii=False,indent=2),encoding="utf-8")
+            except Exception as exc:
+                job["attempts"]=int(job.get("attempts",0))+1
+                delay=min(3600,15*(2**min(job["attempts"],8)))
+                job["next_try"]=int(time.time())+delay
+                job["last_error"]=str(exc)[:500]
+                OUTBOX.write_text(json.dumps(jobs,ensure_ascii=False,indent=2),encoding="utf-8")
+                time.sleep(5)
+        except Exception:
+            time.sleep(10)
+
 if __name__=="__main__":
-    root=tk.Tk()
-    app=StudentApp(root)
-    root.mainloop()
+    if "--background-worker" in sys.argv:
+        run_background_worker()
+    else:
+        root=tk.Tk()
+        app=StudentApp(root)
+        root.protocol("WM_DELETE_WINDOW",app.close)
+        root.mainloop()
