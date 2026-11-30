@@ -8,6 +8,8 @@ from tkinter import ttk, messagebox
 import requests
 
 APP_TITLE = "همراه دانشجو - دانشگاه الزهرا"
+# Change this value whenever a newly distributed installer must request fresh enrollment.
+APP_BUILD_ID = "2026-11-30-reregister-1"
 DEFAULT_SERVER = "https://1010.gerdoo.app"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "AlzahraStudent"
 CONFIG = APP_DIR / "student.json"
@@ -91,6 +93,14 @@ class StudentApp:
         self.root.geometry("780x590")
         self.root.minsize(700,530)
         self.cfg=load_config()
+        # A new distributed build gets a fresh device identity once. APPDATA survives
+        # uninstall/reinstall, so relying on the old token would silently reuse the
+        # previous registration. Keep the upload queue, but discard old credentials.
+        if self.cfg.get("app_build_id") != APP_BUILD_ID:
+            for key in ("device_id", "token", "first_name", "last_name", "major"):
+                self.cfg.pop(key, None)
+            self.cfg["app_build_id"] = APP_BUILD_ID
+            save_config(self.cfg)
         self.session=requests.Session()
         # Ignore stale localhost HTTP(S) proxy settings.
         self.session.trust_env=False
@@ -261,8 +271,9 @@ class StudentApp:
 
     def _enroll(self,server,f,l,m):
         try:
-            did=self.cfg.get("device_id") or str(uuid.uuid4())
-            r=self.session.post(server+"/api/phone/enroll",json={"deviceId":did,"firstName":f,"lastName":l,"major":m},timeout=(15,45))
+            # Always generate a fresh ID for an explicit enrollment operation.
+            did=str(uuid.uuid4())
+            r=self.session.post(server+"/api/phone/enroll",json={"deviceId":did,"firstName":f,"lastName":l,"major":m},timeout=(15,45),headers={"Connection":"close"})
             if not r.ok: raise RuntimeError(f"ثبت‌نام ناموفق ({r.status_code}): {r.text[:400]}")
             data=r.json()
             if not data.get("token"): raise RuntimeError("پاسخ سرور فاقد توکن دستگاه است.")
@@ -585,13 +596,21 @@ def run_background_worker():
                 try:
                     if not path.is_file():
                         raise FileNotFoundError("فایل انتخاب‌شده دیگر در مسیر ذخیره‌شده وجود ندارد.")
-                    with path.open("rb") as stream:
-                        response = session.post(
-                            DEFAULT_SERVER.rstrip("/") + "/api/phone/upload",
-                            headers={**headers, "X-Upload-Id": str(job.get("id", ""))},
-                            files={"file": (path.name, stream, "application/octet-stream")},
-                            timeout=(20, 300))
-                    response.raise_for_status()
+                    # Use a fresh HTTPS connection for each upload. Some hosting
+                    # proxies close idle keep-alive TLS sockets; reusing one caused
+                    # SSLEOFError for every subsequent multipart upload.
+                    upload_session = requests.Session()
+                    upload_session.trust_env = False
+                    try:
+                        with path.open("rb") as stream:
+                            response = upload_session.post(
+                                DEFAULT_SERVER.rstrip("/") + "/api/phone/upload",
+                                headers={**headers, "X-Upload-Id": str(job.get("id", "")), "Connection": "close"},
+                                files={"file": (path.name, stream, "application/octet-stream")},
+                                timeout=(30, 600))
+                        response.raise_for_status()
+                    finally:
+                        upload_session.close()
                     with outbox_lock():
                         latest_jobs = read_outbox_locked()
                         latest_jobs = [j for j in latest_jobs if j.get("id") != job.get("id")]
