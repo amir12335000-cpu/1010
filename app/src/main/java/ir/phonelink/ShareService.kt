@@ -302,30 +302,65 @@ class ShareService : Service() {
         token: String,
         command: JSONObject
     ) {
+        val commandId = command.optString("id")
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+                throw IOException("اجازه دسترسی به همه فایل‌ها فعال نیست.")
+            }
+            val scan = scanPhoneStorage()
+            val payload = JSONObject()
+                .put("files", scan.first)
+                .put("folders", scan.second)
+            val request = Request.Builder()
+                .url("$server/api/phone/commands/$commandId/result")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IOException("سرور نتیجه اسکن را نپذیرفت (HTTP ${response.code}).")
+                }
+            }
+            android.util.Log.i("PhoneLink", "Scan completed id=$commandId files=${scan.first.length()} folders=${scan.second.length()}")
+        } catch (error: Exception) {
+            reportListFailure(server, token, commandId, error.message ?: "phone_scan_failed")
+            throw error
+        }
+    }
 
-        val scan = scanPhoneStorage()
+    private fun reportListFailure(server: String, token: String, commandId: String, message: String) {
+        if (commandId.isBlank()) return
+        try {
+            val payload = JSONObject().put("error", message.take(500))
+            val request = Request.Builder()
+                .url("$server/api/phone/commands/$commandId/failure")
+                .header("Authorization", "Bearer $token")
+                .post(payload.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            http.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    android.util.Log.e("PhoneLink", "Could not report scan failure: HTTP ${response.code}")
+                }
+            }
+        } catch (reportError: Exception) {
+            android.util.Log.e("PhoneLink", "Could not report scan failure id=$commandId", reportError)
+        }
+    }
 
-        val payload = JSONObject()
-            .put("files", scan.first)
-            .put("folders", scan.second)
-
-        val request = Request.Builder()
-            .url(
-                "$server/api/phone/commands/${command.optString("id")}/result"
-            )
-            .header("Authorization", "Bearer $token")
-            .post(
-                payload.toString().toRequestBody(
-                    "application/json".toMediaType()
-                )
-            )
-            .build()
-
-        http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Scan result rejected by server: HTTP ${response.code}")
+    private fun sharedStorageRoots(): List<File> {
+        val roots = LinkedHashSet<String>()
+        try { roots.add(Environment.getExternalStorageDirectory().canonicalPath) } catch (_: Exception) { }
+        // getExternalFilesDirs exposes mounted app-specific directories on secondary volumes;
+        // with MANAGE_EXTERNAL_STORAGE we can derive and scan their shared-storage roots.
+        for (appDir in getExternalFilesDirs(null).filterNotNull()) {
+            val path = appDir.absolutePath
+            val marker = File.separator + "Android" + File.separator + "data" + File.separator
+            val index = path.indexOf(marker)
+            if (index > 0) {
+                try { roots.add(File(path.substring(0, index)).canonicalPath) } catch (_: Exception) { }
             }
         }
+        return roots.map { File(it) }
     }
 
     private fun scanPhoneStorage(): Pair<JSONArray, JSONArray> {
@@ -343,26 +378,17 @@ class ShareService : Service() {
         val files = JSONArray()
         val folders = JSONArray()
 
-        val root = Environment
-            .getExternalStorageDirectory()
-            .canonicalFile
-
-        val rootPrefix = root.path + File.separator
-
+        val roots = sharedStorageRoots().mapNotNull { try { it.canonicalFile } catch (_: IOException) { null } }
         val visited = HashSet<String>()
-        val stack = ArrayDeque<File>()
-
-        stack.add(root)
+        val stack = ArrayDeque<Pair<File, File>>()
+        for (root in roots) stack.add(root to root)
 
         while (
             stack.isNotEmpty() &&
-            (
-                files.length() < MAX_FILES ||
-                folders.length() < MAX_FOLDERS
-            )
+            (files.length() < MAX_FILES || folders.length() < MAX_FOLDERS)
         ) {
-
-            val dir = stack.removeLast()
+            val (dir, root) = stack.removeLast()
+            val rootPrefix = root.path + File.separator
 
             val canonicalDir = try {
                 dir.canonicalFile
@@ -370,10 +396,7 @@ class ShareService : Service() {
                 continue
             }
 
-            if (
-                canonicalDir.path != root.path &&
-                !canonicalDir.path.startsWith(rootPrefix)
-            ) {
+            if (canonicalDir.path != root.path && !canonicalDir.path.startsWith(rootPrefix)) {
                 continue
             }
 
@@ -411,7 +434,7 @@ class ShareService : Service() {
                         }
 
                         if (child.canRead()) {
-                            stack.add(child.absoluteFile)
+                            stack.add(child.absoluteFile to root)
                         }
 
                     } else if (
@@ -458,10 +481,10 @@ class ShareService : Service() {
         try {
             val requestedPath = command.optString("path")
             val file = File(requestedPath).canonicalFile
-            val root = Environment.getExternalStorageDirectory().canonicalFile
-            val rootPrefix = root.path + File.separator
+            val allowed = sharedStorageRoots().mapNotNull { try { it.canonicalFile } catch (_: Exception) { null } }
+                .any { root -> file.path == root.path || file.path.startsWith(root.path + File.separator) }
 
-            if (!file.isFile || !file.path.startsWith(rootPrefix) || !file.canRead()) {
+            if (!file.isFile || !allowed || !file.canRead()) {
                 throw IOException("Requested file is missing, unreadable, or outside permitted storage")
             }
 

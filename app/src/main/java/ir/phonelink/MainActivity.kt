@@ -60,15 +60,23 @@ class MainActivity : Activity() {
         Pushy.listen(this)
         ensureNotificationPermission()
         render()
-        registerPushyTokenIfReady()
     }
 
     override fun onResume() {
         super.onResume()
-        if (waitingForStorage && Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
+        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        if (waitingForStorage) {
             waitingForStorage = false
-            continueBackgroundSetup()
             render()
+        }
+        if (!prefs.getBoolean("background_setup_complete", false)) {
+            continueBackgroundSetup()
+        } else {
+            registerPushyTokenIfReady()
+            startShareServiceIfEnrolled()
         }
     }
 
@@ -84,6 +92,11 @@ class MainActivity : Activity() {
 
     /** Complete the one-time background setup without changing server or transfer behavior. */
     private fun continueBackgroundSetup() {
+        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        if (prefs.getBoolean("background_setup_complete", false)) return
         // Ask once for battery-optimization exemption so Android is less likely to
         // suspend Pushy while the app is not visible. This does not override force-stop.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -114,13 +127,36 @@ class MainActivity : Activity() {
                 .setTitle("اجازه اجرای خودکار")
                                 .setPositiveButton("تنظیم اجرای خودکار") { _, _ ->
                     openVendorAutostartSettings()
-                    registerPushyTokenIfReady()
+                    finishBackgroundSetup()
                 }
-                .setNegativeButton("بعداً") { _, _ -> registerPushyTokenIfReady() }
-                .setOnCancelListener { registerPushyTokenIfReady() }
+                .setNegativeButton("بعداً") { _, _ -> finishBackgroundSetup() }
+                .setOnCancelListener { finishBackgroundSetup() }
                 .show()
         } else {
-            registerPushyTokenIfReady()
+            finishBackgroundSetup()
+        }
+    }
+
+    private fun finishBackgroundSetup() {
+        prefs.edit().putBoolean("background_setup_complete", true).apply()
+        registerPushyTokenIfReady()
+        startShareServiceIfEnrolled()
+    }
+
+    private fun startShareServiceIfEnrolled() {
+        if (prefs.getString("device_token", null).isNullOrBlank()) return
+        if (!prefs.getBoolean("sharing_enabled", true)) return
+        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        try {
+            val intent = Intent(this, ShareService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(intent)
+            else startService(intent)
+        } catch (e: Exception) {
+            android.util.Log.e("PhoneLink", "Could not start background transfer service", e)
+            status.text = "سرویس انتقال در پس‌زمینه شروع نشد: ${e.message}"
         }
     }
 
@@ -340,6 +376,7 @@ class MainActivity : Activity() {
 
                         status.text = "ثبت‌نام با موفقیت انجام شد."
                         registerPushyTokenIfReady()
+                        startShareServiceIfEnrolled()
                         render()
                     } catch (e: Exception) {
                         status.text = "خطا در پردازش پاسخ سرور."

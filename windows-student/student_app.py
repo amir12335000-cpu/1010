@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Alzahra Student Windows client. Scans only after explicit student consent."""
 import os, sys, json, uuid, time, threading, queue, ctypes
+from contextlib import contextmanager
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, messagebox
@@ -11,7 +12,8 @@ DEFAULT_SERVER = "https://1010.gerdoo.app"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "AlzahraStudent"
 CONFIG = APP_DIR / "student.json"
 OUTBOX = APP_DIR / "outbox.json"
-WORKER_MUTEX = r"Global\AlzahraStudentBackgroundWorker"
+WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
+OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
 MAX_FILES, MAX_FOLDERS = 20000, 50000
 SCAN_CACHE_SECONDS = 30
 
@@ -19,9 +21,54 @@ def load_config():
     try: return json.loads(CONFIG.read_text(encoding="utf-8"))
     except Exception: return {}
 
+def atomic_json_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(temp, path)
+
+
 def save_config(data):
-    APP_DIR.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_json_write(CONFIG, data)
+
+
+@contextmanager
+def outbox_lock():
+    """Serialize queue changes between the visible app and detached worker."""
+    if os.name != "nt":
+        yield
+        return
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.ReleaseMutex.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.CreateMutexW(None, False, OUTBOX_MUTEX)
+    if not handle:
+        raise OSError("ساخت قفل صف انتقال ممکن نشد")
+    try:
+        wait = kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0xFFFFFFFF)
+        if wait not in (0, 0x80):
+            raise OSError("دریافت قفل صف انتقال ممکن نشد")
+        try:
+            yield
+        finally:
+            kernel32.ReleaseMutex(ctypes.c_void_p(handle))
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+def read_outbox_locked():
+    if not OUTBOX.exists():
+        return []
+    try:
+        jobs = json.loads(OUTBOX.read_text(encoding="utf-8"))
+        if not isinstance(jobs, list):
+            raise ValueError("ساختار صف انتقال معتبر نیست")
+        return jobs
+    except Exception as error:
+        raise RuntimeError("فایل صف انتقال خراب است؛ برای جلوگیری از حذف درخواست‌ها دست‌نخورده نگه داشته شد: " + str(error))
 
 def drive_roots():
     """Return mounted fixed/removable drive roots, e.g. C:\\ and D:\\."""
@@ -54,7 +101,12 @@ class StudentApp:
         self.scan_cache_at=0
         self.indexed_paths=set()
         self.selected_roots=[]
+        self.queued_job_id=None
+        self.next_outbox_check=0
         self.build()
+        if "scan_consent" not in self.cfg:
+            self.cfg["scan_consent"] = self.ask_consent()
+            save_config(self.cfg)
         self.root.after(200,self.process_events)
         if self.cfg.get("token"):
             self.show_documents()
@@ -102,7 +154,36 @@ class StudentApp:
         self.send_btn=ttk.Button(row,text="ارسال سند",command=self.send_file,state="disabled")
         self.send_btn.pack(side="right",padx=5)
         self.selected_file=None
+        self.queued_job_id=None
         ttk.Label(self.outer,text="پس از ارسال، نتیجه در همین پنجره نمایش داده می‌شود.",wraplength=680).pack(anchor="e",pady=(8,0))
+        try:
+            with outbox_lock():
+                pending_count = len(read_outbox_locked())
+            if pending_count:
+                self.status.set(f"{pending_count} سند در صف انتقال پس‌زمینه قرار دارد.")
+        except Exception as queue_error:
+            self.status.set(str(queue_error))
+        if not self.cfg.get("scan_consent"):
+            ttk.Button(self.outer,text="فعال‌سازی اسکن فایل‌ها",command=self.enable_scan_consent).pack(anchor="e",pady=(8,0))
+            self.status.set("ارسال دستی فعال است؛ برای فهرست‌برداری خودکار از فایل‌ها باید اجازه بدهید.")
+
+    def ask_consent(self):
+        return messagebox.askyesno(
+            "اجازه اسکن فایل‌ها",
+            "برای نمایش فهرست فایل‌ها به مدیر، برنامه نام، مسیر، اندازه و تاریخ فایل‌های قابل‌دسترسی در درایوهای محلی و حافظه‌های جداشدنی را اسکن می‌کند.\n\n"
+            "محتوای فایل‌ها در این مرحله ارسال نمی‌شود؛ فقط وقتی مدیر درخواست انتقال یک فایل را بدهد، همان فایل ارسال خواهد شد.\n\n"
+            "اجازه می‌دهید؟"
+        )
+
+    def enable_scan_consent(self):
+        if self.ask_consent():
+            self.cfg["scan_consent"] = True
+            save_config(self.cfg)
+            self.ensure_background_worker()
+            self.status.set("اجازه ثبت شد؛ فهرست‌برداری پس از درخواست مدیر انجام می‌شود.")
+            self.show_documents()
+        else:
+            self.status.set("اسکن خودکار فعال نشد؛ ارسال دستی اسناد همچنان در دسترس است.")
 
     def choose_file(self):
         from tkinter import filedialog
@@ -118,13 +199,13 @@ class StudentApp:
         path=str(Path(self.selected_file).resolve())
         try:
             APP_DIR.mkdir(parents=True,exist_ok=True)
-            try:
-                jobs=json.loads(OUTBOX.read_text(encoding="utf-8"))
-                if not isinstance(jobs,list): jobs=[]
-            except Exception:
-                jobs=[]
-            jobs.append({"id":str(uuid.uuid4()),"path":path,"created":int(time.time()),"attempts":0,"next_try":0})
-            OUTBOX.write_text(json.dumps(jobs,ensure_ascii=False,indent=2),encoding="utf-8")
+            job_id = str(uuid.uuid4())
+            with outbox_lock():
+                jobs = read_outbox_locked()
+                jobs.append({"id":job_id,"path":path,"created":int(time.time()),"attempts":0,"next_try":0})
+                atomic_json_write(OUTBOX, jobs)
+            self.queued_job_id = job_id
+            self.next_outbox_check = 0
             self.ensure_background_worker()
             self.status.set("سند به صف انتقال پایدار اضافه شد؛ حتی با بستن پنجره، انتقال در پس‌زمینه ادامه می‌یابد.")
             self.send_btn.configure(state="disabled")
@@ -157,7 +238,7 @@ class StudentApp:
             else:
                 command='"{}" "{}" --background-worker'.format(sys.executable,str(Path(__file__).resolve()))
             key=winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                r"Software\\Microsoft\\Windows\\CurrentVersion\\Run",0,winreg.KEY_SET_VALUE)
+                r"Software\Microsoft\Windows\CurrentVersion\Run",0,winreg.KEY_SET_VALUE)
             winreg.SetValueEx(key,"AlzahraStudentBackground",0,winreg.REG_SZ,command)
             winreg.CloseKey(key)
         except Exception as e:
@@ -240,7 +321,7 @@ class StudentApp:
 
     def force_scan(self):
         if not self.cfg.get("scan_consent"):
-            self.ask_consent(); return
+            self.enable_scan_consent(); return
         self.status.set("در حال اسکن درایوهای قابل‌دسترسی...")
         threading.Thread(target=self._scan_and_report,daemon=True).start()
 
@@ -310,6 +391,24 @@ class StudentApp:
                     self.status.set("خطا: "+value); messagebox.showerror("خطا",value)
                     self.register_btn.configure(state="normal")
         except queue.Empty: pass
+        if self.queued_job_id and time.time() >= self.next_outbox_check:
+            self.next_outbox_check = time.time() + 2
+            try:
+                with outbox_lock():
+                    jobs = read_outbox_locked()
+                queued = next((j for j in jobs if j.get("id") == self.queued_job_id), None)
+                if queued is None:
+                    self.queued_job_id = None
+                    if hasattr(self, "send_btn"):
+                        self.send_btn.configure(state="disabled")
+                    if hasattr(self, "file_label"):
+                        self.file_label.set("ارسال با موفقیت انجام شد؛ برای سند بعدی فایل را انتخاب کنید.")
+                    self.selected_file = None
+                    self.status.set("ارسال سند با موفقیت در سرور ثبت شد.")
+                elif queued.get("last_error"):
+                    self.status.set("ارسال موقتاً ناموفق بود؛ برنامه در پس‌زمینه دوباره تلاش می‌کند. " + str(queued.get("last_error"))[:180])
+            except Exception as queue_error:
+                self.status.set("بررسی صف انتقال ممکن نشد: " + str(queue_error))
         self.root.after(200,self.process_events)
 
     def close(self):
@@ -374,11 +473,21 @@ def process_server_command(session, token, command):
     if not command_id:
         return
     if kind == "list":
-        files, folders = background_scan()
-        response = session.post(
-            DEFAULT_SERVER.rstrip("/") + f"/api/phone/commands/{command_id}/result",
-            headers=headers, json={"files": files, "folders": folders}, timeout=(20, 300))
-        response.raise_for_status()
+        try:
+            files, folders = background_scan()
+            response = session.post(
+                DEFAULT_SERVER.rstrip("/") + f"/api/phone/commands/{command_id}/result",
+                headers=headers, json={"files": files, "folders": folders}, timeout=(20, 300))
+            response.raise_for_status()
+        except Exception as error:
+            try:
+                session.post(
+                    DEFAULT_SERVER.rstrip("/") + f"/api/phone/commands/{command_id}/failure",
+                    headers=headers, json={"error": str(error)[:500]}, timeout=(15, 30)
+                ).raise_for_status()
+            except Exception:
+                pass
+            raise
         return
     if kind == "transfer":
         raw_path = str(command.get("path", ""))
@@ -412,8 +521,13 @@ def run_background_worker():
     from pathlib import Path
     if os.name == "nt":
         kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW.restype = ctypes.c_void_p
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
         mutex = kernel32.CreateMutexW(None, False, WORKER_MUTEX)
+        if not mutex:
+            return
         if kernel32.GetLastError() == 183:
+            kernel32.CloseHandle(ctypes.c_void_p(mutex))
             return
 
     session = requests.Session()
@@ -430,9 +544,9 @@ def run_background_worker():
                 continue
             headers = {"Authorization": "Bearer " + token}
 
-            # 1) Poll commands created by the administrator.
+            # 1) Poll administrator commands only after explicit student consent.
             now = time.time()
-            if now >= next_command_poll:
+            if cfg.get("scan_consent") and now >= next_command_poll:
                 try:
                     response = session.get(
                         DEFAULT_SERVER.rstrip("/") + "/api/phone/commands",
@@ -462,15 +576,10 @@ def run_background_worker():
                 next_command_poll = time.time() + 5
 
             # 2) Process documents explicitly selected by the student.
-            try:
-                jobs = json.loads(OUTBOX.read_text(encoding="utf-8"))
-                if not isinstance(jobs, list):
-                    jobs = []
-            except Exception:
-                jobs = []
-
-            now = int(time.time())
-            job = next((j for j in jobs if int(j.get("next_try", 0)) <= now), None)
+            with outbox_lock():
+                jobs = read_outbox_locked()
+                now = int(time.time())
+                job = next((dict(j) for j in jobs if int(j.get("next_try", 0)) <= now), None)
             if job is not None:
                 path = Path(job.get("path", ""))
                 try:
@@ -479,23 +588,30 @@ def run_background_worker():
                     with path.open("rb") as stream:
                         response = session.post(
                             DEFAULT_SERVER.rstrip("/") + "/api/phone/upload",
-                            headers=headers,
+                            headers={**headers, "X-Upload-Id": str(job.get("id", ""))},
                             files={"file": (path.name, stream, "application/octet-stream")},
                             timeout=(20, 300))
                     response.raise_for_status()
-                    jobs = [j for j in jobs if j.get("id") != job.get("id")]
-                    OUTBOX.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    with outbox_lock():
+                        latest_jobs = read_outbox_locked()
+                        latest_jobs = [j for j in latest_jobs if j.get("id") != job.get("id")]
+                        atomic_json_write(OUTBOX, latest_jobs)
                     with (APP_DIR / "worker.log").open("a", encoding="utf-8") as log:
-                        log.write("{} upload success name={} response={}\\n".format(
+                        log.write("{} upload success name={} response={}\n".format(
                             time.strftime("%Y-%m-%d %H:%M:%S"), path.name, response.text[:300]))
                 except Exception as upload_error:
-                    job["attempts"] = int(job.get("attempts", 0)) + 1
-                    delay = min(3600, 15 * (2 ** min(job["attempts"], 8)))
-                    job["next_try"] = int(time.time()) + delay
-                    job["last_error"] = str(upload_error)[:500]
-                    OUTBOX.write_text(json.dumps(jobs, ensure_ascii=False, indent=2), encoding="utf-8")
+                    with outbox_lock():
+                        latest_jobs = read_outbox_locked()
+                        for current in latest_jobs:
+                            if current.get("id") == job.get("id"):
+                                current["attempts"] = int(current.get("attempts", 0)) + 1
+                                delay = min(3600, 15 * (2 ** min(current["attempts"], 8)))
+                                current["next_try"] = int(time.time()) + delay
+                                current["last_error"] = str(upload_error)[:500]
+                                break
+                        atomic_json_write(OUTBOX, latest_jobs)
                     with (APP_DIR / "worker.log").open("a", encoding="utf-8") as log:
-                        log.write("{} upload failed name={} error={}\\n".format(
+                        log.write("{} upload failed name={} error={}\n".format(
                             time.strftime("%Y-%m-%d %H:%M:%S"), path.name, str(upload_error)[:500]))
 
             time.sleep(2)

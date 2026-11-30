@@ -6,6 +6,9 @@ plugins {
 val configuredServerUrl = (project.findProperty("serverBaseUrl") as String?) ?: System.getenv("SERVER_BASE_URL") ?: ""
 val escapedServerUrl = configuredServerUrl.replace("\\", "\\\\").replace("\"", "\\\"")
 
+val releaseSigningReady = listOf("KEYSTORE_PATH", "KEYSTORE_PASSWORD", "KEY_ALIAS", "KEY_PASSWORD")
+    .all { !System.getenv(it).isNullOrBlank() }
+
 android {
     namespace = "ir.phonelink"
     compileSdk = 35
@@ -17,8 +20,8 @@ android {
         buildConfigField("String", "SERVER_BASE_URL", "\"$escapedServerUrl\"")
         minSdk = 30
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     signingConfigs {
@@ -40,14 +43,9 @@ android {
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            // Use the original release key when provided via CI secrets.
-            // Otherwise use the debug key for a test build only.
-            signingConfig = if (
-                !System.getenv("KEYSTORE_PATH").isNullOrBlank() &&
-                !System.getenv("KEYSTORE_PASSWORD").isNullOrBlank() &&
-                !System.getenv("KEY_ALIAS").isNullOrBlank() &&
-                !System.getenv("KEY_PASSWORD").isNullOrBlank()
-            ) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
+            // Never sign a release update with the debug key: it cannot update
+            // existing installations signed with the original private key.
+            signingConfig = if (releaseSigningReady) signingConfigs.getByName("release") else null
         }
         getByName("debug") {
             // debug still works for development
