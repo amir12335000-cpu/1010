@@ -46,6 +46,9 @@ function safeEqual(a, b) {
 // ---------- مدیریت حافظه و ذخیره ----------
 let saveTimer = null;
 let dirty = false;
+let stateLoaded = false;
+const stateFileExistedAtStartup = fs.existsSync(stateFile);
+let stateLoadFailed = false;
 
 function markDirty() {
   dirty = true;
@@ -60,6 +63,16 @@ function markDirty() {
 }
 
 function saveStateNow() {
+  // Never replace a missing/corrupt previous state with an empty state.
+  // A first-time enrollment is allowed to create the initial state.
+  if (stateLoadFailed) {
+    console.error('[storage] save skipped: existing state could not be parsed; original state file is preserved');
+    return;
+  }
+  if (!stateLoaded && stateFileExistedAtStartup && devices.size === 0) {
+    console.warn('[storage] save skipped: existing state was not loaded; refusing to overwrite it');
+    return;
+  }
   try {
     // فقط داده‌های لازم را نگه می‌داریم
     const state = {
@@ -76,25 +89,28 @@ function saveStateNow() {
 }
 
 function loadState() {
-  if (!fs.existsSync(stateFile)) return;
+  if (!fs.existsSync(stateFile)) {
+    console.error(`[storage] state file not found: ${stateFile}; previous devices cannot be restored from this volume`);
+    return;
+  }
   try {
     const s = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
-    for (const d of s.devices || []) devices.set(d.deviceId, d);
-    for (const c of s.commands || []) commands.set(c.id, c);
-    for (const t of s.transfers || []) transfers.set(t.id, t);
+    if (!s || typeof s !== 'object' || !Array.isArray(s.devices) ||
+        (s.commands !== undefined && !Array.isArray(s.commands)) ||
+        (s.transfers !== undefined && !Array.isArray(s.transfers))) {
+      throw new Error('state.json has an invalid structure');
+    }
+    for (const d of s.devices || []) if (d && d.deviceId) devices.set(d.deviceId, d);
+    for (const c of s.commands || []) if (c && c.id) commands.set(c.id, c);
+    for (const t of s.transfers || []) if (t && t.id) transfers.set(t.id, t);
+    stateLoaded = true;
     console.log(`Loaded ${devices.size} devices, ${commands.size} commands, ${transfers.size} transfers`);
   } catch (e) {
-    console.error('Could not load state:', e.message);
+    stateLoadFailed = true;
+    console.error('[storage] Could not load state; original file was left untouched:', e.message);
   }
 }
 loadState();
-
-// Resolve legacy device records by either their Map key or stored deviceId.
-// This keeps older persisted records addressable without changing their IDs.
-function getDeviceById(id) {
-  const key = String(id || '');
-  return devices.get(key) || [...devices.values()].find(d => String(d.deviceId || '') === key) || null;
-}
 
 // پاک‌سازی دوره‌ای حافظه (هر ۱۰ دقیقه)
 setInterval(() => {
@@ -130,6 +146,13 @@ setInterval(() => {
     if (attempts >= 3) {
       command.status = 'failed';
       command.failedAt = now;
+      command.error = command.error || 'phone_did_not_complete_command_after_3_attempts';
+      const transfer = transfers.get(command.id);
+      if (transfer && !['complete', 'cancelled'].includes(transfer.status)) {
+        transfer.status = 'failed';
+        transfer.error = command.error;
+        transfer.failedAt = now;
+      }
       changed = true;
       console.error(`[command] failed after retries device=${command.deviceId} command=${command.id} type=${command.type}`);
       continue;
@@ -137,6 +160,11 @@ setInterval(() => {
 
     command.status = 'pending';
     command.deliveredAt = null;
+    const transfer = transfers.get(command.id);
+    if (transfer && !['complete', 'cancelled'].includes(transfer.status)) {
+      transfer.status = 'queued';
+      transfer.retryAt = now;
+    }
     changed = true;
     console.warn(`[command] retry queued device=${command.deviceId} command=${command.id} attempt=${attempts + 1}`);
     void sendPushyWake(command.deviceId);
@@ -251,7 +279,7 @@ app.get('/api/admin/devices', admin, (_req, res) => {
 
 app.post('/api/admin/devices/:id/approve', admin, (req, res) => {
   try {
-    const device = getDeviceById(req.params.id);
+    const device = devices.get(req.params.id);
     if (!device || device.revoked) return res.status(404).json({ error: 'not_found' });
     device.approved = true;
     device.approvedAt = Date.now();
@@ -264,7 +292,7 @@ app.post('/api/admin/devices/:id/approve', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/revoke', admin, (req, res) => {
   try {
-    const device = getDeviceById(req.params.id);
+    const device = devices.get(req.params.id);
     if (!device) return res.status(404).json({ error: 'not_found' });
     device.revoked = true;
     device.tokenHash = '';
@@ -277,11 +305,11 @@ app.post('/api/admin/devices/:id/revoke', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
   try {
-    const device = getDeviceById(req.params.id);
+    const device = devices.get(req.params.id);
     if (!device || !device.approved || device.revoked) {
       return res.status(404).json({ error: 'device_not_available' });
     }
-    const command = createCommand(device.deviceId, 'list');
+    const command = createCommand(req.params.id, 'list');
     res.json({ commandId: command.id });
   } catch (e) {
     console.error('scan error:', e.message);
@@ -289,9 +317,28 @@ app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
   }
 });
 
+app.get('/api/admin/commands/:id', admin, (req, res) => {
+  const command = commands.get(req.params.id);
+  if (!command || command.type !== 'list') return res.status(404).json({ error: 'command_not_found' });
+  const device = devices.get(command.deviceId);
+  res.json({
+    id: command.id,
+    type: command.type,
+    status: command.status,
+    attempts: Number(command.attempts || 0),
+    error: command.error || null,
+    createdAt: command.createdAt || null,
+    deliveredAt: command.deliveredAt || null,
+    completedAt: command.completedAt || null,
+    failedAt: command.failedAt || null,
+    retryAt: command.retryAt || null,
+    deviceLastSeen: device?.lastSeen || null
+  });
+});
+
 app.get('/api/admin/devices/:id/files', admin, (req, res) => {
   try {
-    const device = getDeviceById(req.params.id);
+    const device = devices.get(req.params.id);
     if (!device) return res.status(404).json({ error: 'not_found' });
     const files = (Array.isArray(device.files) ? device.files : []).map(normalizePhoneFile).filter(Boolean);
     res.json({ files, folders: Array.isArray(device.folders) ? device.folders : [], updatedAt: device.filesUpdatedAt || null });
@@ -302,7 +349,7 @@ app.get('/api/admin/devices/:id/files', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
   try {
-    const device = getDeviceById(req.params.id);
+    const device = devices.get(req.params.id);
     if (!device || !device.approved || device.revoked) {
       return res.status(404).json({ error: 'device_not_available' });
     }
@@ -310,10 +357,10 @@ app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
     const knownFile = (device.files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
     if (!knownFile) return res.status(400).json({ error: 'file_not_in_latest_device_listing' });
 
-    const command = createCommand(device.deviceId, 'transfer', { path: knownFile.path });
+    const command = createCommand(req.params.id, 'transfer', { path: knownFile.path });
     transfers.set(command.id, {
       id: command.id,
-      deviceId: device.deviceId,
+      deviceId: req.params.id,
       name: path.basename(knownFile.path),
       path: knownFile.path,
       status: 'queued',
@@ -329,7 +376,7 @@ app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/transfers/batch', admin, (req, res) => {
   try {
-    const device = getDeviceById(req.params.id);
+    const device = devices.get(req.params.id);
     if (!device) return res.status(404).json({ error: 'device_not_found' });
     const paths = Array.isArray(req.body.paths) ? [...new Set(req.body.paths.map(cleanPhonePath))] : [];
     if (!paths.length || paths.length > 100) return res.status(400).json({ error: 'invalid_batch_size' });
@@ -337,7 +384,7 @@ app.post('/api/admin/devices/:id/transfers/batch', admin, (req, res) => {
     for (const requestedPath of paths) {
       const knownFile = (device.files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
       if (!knownFile) continue;
-      const command = createCommand(device.deviceId, 'transfer', { path: knownFile.path });
+      const command = createCommand(req.params.id, 'transfer', { path: knownFile.path });
       transfers.set(command.id, {
         id: command.id, deviceId: req.params.id, path: knownFile.path,
         name: knownFile.name || path.basename(knownFile.path),
@@ -358,7 +405,7 @@ app.post('/api/admin/transfers/:id/cancel', admin, (req, res) => {
   try {
     const transfer = transfers.get(req.params.id);
     const command = commands.get(req.params.id);
-    if (!transfer || !command || !['queued', 'delivered'].includes(transfer.status)) {
+    if (!transfer || !command || !['queued', 'delivered', 'processing'].includes(transfer.status)) {
       return res.status(409).json({ error: 'transfer_not_cancellable' });
     }
     transfer.status = 'cancelled';
@@ -510,12 +557,26 @@ app.post('/api/phone/pushy-token', phone, (req, res) => {
 app.get('/api/phone/commands', phone, (req, res) => {
   try {
     req.device.lastSeen = Date.now();
-    const pending = [...commands.values()].filter(c => c.deviceId === req.device.deviceId && c.status === 'pending');
+    const pending = [...commands.values()].filter(c => c.deviceId === req.device.deviceId && c.status === 'pending' && (!c.retryAt || c.retryAt <= Date.now()));
     const now = Date.now();
     for (const command of pending) {
       command.status = 'delivered';
       command.deliveredAt = now;
+      delete command.retryAt;
       command.attempts = Number(command.attempts || 0) + 1;
+
+      // Reflect command pickup in the transfer list immediately.
+      // This does not claim the file has uploaded; only the phone has fetched the job.
+      if (command.type === 'transfer') {
+        const transfer = transfers.get(command.id);
+        if (transfer && !['complete', 'cancelled', 'failed'].includes(transfer.status)) {
+          transfer.status = 'processing';
+          transfer.startedAt = transfer.startedAt || now;
+          transfer.lastAttemptAt = now;
+          transfer.attempts = command.attempts;
+          delete transfer.retryAt;
+        }
+      }
     }
     if (pending.length) {
       markDirty();
@@ -533,16 +594,18 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
     if (!command || command.deviceId !== req.device.deviceId || command.type !== 'list' || command.status === 'cancelled') {
       return res.status(404).json({ error: 'not_found' });
     }
-    req.device.files = (Array.isArray(req.body.files) ? req.body.files : []).map(normalizePhoneFile).filter(Boolean);
+    req.device.files = (Array.isArray(req.body.files) ? req.body.files : []).map(normalizePhoneFile).filter(Boolean).slice(0, 20000);
     req.device.folders = (Array.isArray(req.body.folders) ? req.body.folders : []).map(item => {
       if (!item || typeof item !== 'object') return null;
       const folderPath = cleanPhonePath(item.path);
       if (!folderPath) return null;
       return { path: folderPath, name: String(item.name || path.basename(folderPath)).trim() || path.basename(folderPath) };
-    }).filter(Boolean);
+    }).filter(Boolean).slice(0, 50000);
     req.device.filesUpdatedAt = Date.now();
     command.status = 'complete';
     command.completedAt = Date.now();
+    delete command.error;
+    delete command.retryAt;
     markDirty();
     console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${req.device.files.length} folders=${req.device.folders.length}`);
     res.json({ ok: true });
@@ -551,45 +614,55 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
   }
 });
 
-// Chunked, unlimited Windows scan results. Small requests avoid the 20 MB JSON limit.
-app.post('/api/phone/commands/:id/result/chunk', phone, (req, res) => {
+app.post('/api/phone/commands/:id/failure', phone, (req, res) => {
   try {
     const command = commands.get(req.params.id);
-    if (!command || command.deviceId !== req.device.deviceId || command.type !== 'list' || command.status === 'cancelled') {
+    if (!command || command.deviceId !== req.device.deviceId || command.type !== 'list' ||
+        ['complete', 'cancelled', 'failed'].includes(command.status)) {
+      return res.status(404).json({ error: 'command_not_found' });
+    }
+    const message = String(req.body?.error || 'phone_scan_failed').slice(0, 500);
+    command.error = message;
+    command.lastErrorAt = Date.now();
+    const attempts = Number(command.attempts || 1);
+    if (attempts >= 3) {
+      command.status = 'failed';
+      command.failedAt = Date.now();
+    } else {
+      command.status = 'pending';
+      command.deliveredAt = null;
+      command.retryAt = Date.now() + 15000;
+      setTimeout(() => { void sendPushyWake(command.deviceId); }, 16000).unref?.();
+    }
+    markDirty();
+    console.warn(`[scan] device reported failure device=${command.deviceId} command=${command.id} attempt=${attempts}: ${message}`);
+    res.json({ ok: true, retry: command.status === 'pending', status: command.status });
+  } catch (e) {
+    console.error('scan failure report error:', e.message);
+    res.status(500).json({ error: 'server_error' });
+  }
+});
+
+app.post('/api/phone/transfers/:id/failure', phone, (req, res) => {
+  try {
+    const command = commands.get(req.params.id);
+    const transfer = transfers.get(req.params.id);
+    if (!command || !transfer || command.deviceId !== req.device.deviceId ||
+        command.type !== 'transfer' || ['complete', 'cancelled'].includes(command.status)) {
       return res.status(404).json({ error: 'not_found' });
     }
-    if (req.body.reset === true) {
-      req.device.files = [];
-      req.device.folders = [];
-      req.device.scanInProgress = true;
-    }
-    // Extend the command lease while a long, unlimited scan is actively sending chunks.
-    command.deliveredAt = Date.now();
-    if (!Array.isArray(req.device.files)) req.device.files = [];
-    if (!Array.isArray(req.device.folders)) req.device.folders = [];
-    const newFiles = (Array.isArray(req.body.files) ? req.body.files : []).map(normalizePhoneFile).filter(Boolean);
-    const newFolders = (Array.isArray(req.body.folders) ? req.body.folders : []).map(item => {
-      if (!item || typeof item !== 'object') return null;
-      const folderPath = cleanPhonePath(item.path);
-      if (!folderPath) return null;
-      return { path: folderPath, name: String(item.name || path.basename(folderPath)).trim() || path.basename(folderPath) };
-    }).filter(Boolean);
-    req.device.files.push(...newFiles);
-    req.device.folders.push(...newFolders);
-    if (req.body.complete === true) {
-      req.device.filesUpdatedAt = Date.now();
-      req.device.scanInProgress = false;
-      command.status = 'complete';
-      command.completedAt = Date.now();
-      console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${req.device.files.length} folders=${req.device.folders.length}`);
-    }
-    // Persist once at completion; serializing a huge state file after every small chunk
-    // would overload the server during multi-minute scans.
-    if (req.body.complete === true) markDirty();
-    res.json({ ok: true, files: req.device.files.length, folders: req.device.folders.length, complete: req.body.complete === true });
+    const message = String(req.body?.error || 'phone_transfer_failed').slice(0, 500);
+    command.error = message;
+    command.lastErrorAt = Date.now();
+    transfer.error = message;
+    transfer.lastErrorAt = Date.now();
+    // Leave the command delivered/transfer processing. The existing five-minute
+    // lease will requeue it, with a bounded retry count, avoiding tight retry loops.
+    markDirty();
+    console.warn(`[transfer] device reported failure id=${command.id}: ${message}`);
+    res.json({ ok: true, retry: true });
   } catch (e) {
-    console.error('scan chunk error:', e.message);
-    res.status(500).json({ error: 'scan_chunk_failed' });
+    res.status(500).json({ error: 'server_error' });
   }
 });
 
@@ -636,7 +709,7 @@ app.post('/api/phone/transfers/:id/file', phone, upload.single('file'), (req, re
     console.log(`[transfer] completed device=${req.device.deviceId} transfer=${transfer.id} name=${transfer.name}`);
     res.json({ ok: true });
   } catch (e) {
-    console.error('transfer file error:', e.message);
+    console.error(`[transfer] upload failed id=${req.params.id} device=${req.device?.deviceId || 'unknown'}:`, e.message);
     if (req.file?.path && fs.existsSync(req.file.path)) {
       try { fs.unlinkSync(req.file.path); } catch (_) {}
     }
@@ -658,6 +731,20 @@ app.post('/api/phone/revoke', phone, (req, res) => {
 app.post('/api/phone/upload', phone, upload.single('file'), (req, res) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'no_file' });
+    const clientUploadId = String(req.get('X-Upload-Id') || '').trim();
+    if (clientUploadId && !/^[a-zA-Z0-9-]{8,80}$/.test(clientUploadId)) {
+      try { fs.unlinkSync(req.file.path); } catch (_) {}
+      return res.status(400).json({ error: 'invalid_upload_id' });
+    }
+    if (clientUploadId) {
+      const existing = [...transfers.values()].find(t =>
+        t.deviceId === req.device.deviceId && t.clientUploadId === clientUploadId
+      );
+      if (existing) {
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+        return res.json({ ok: true, transferId: existing.id, name: existing.name, duplicate: true });
+      }
+    }
 
     const safeName = path.basename(req.file.originalname)
       .replace(/[^a-zA-Z0-9._\-\u0600-\u06FF]/g, '_')
@@ -680,6 +767,7 @@ app.post('/api/phone/upload', phone, upload.single('file'), (req, res) => {
       completedAt: Date.now(),
       savedPath: destination,
       uploadedByStudent: true,
+      clientUploadId: clientUploadId || undefined,
       studentName: `${req.device.firstName} ${req.device.lastName}`
     });
 
@@ -731,4 +819,16 @@ process.on('unhandledRejection', (err) => {
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Alzahra server listening on ${PORT}`);
+  console.log(`[storage] dataDir=${dataDir} stateFile=${stateFile} loaded=${stateLoaded} devices=${devices.size}`);
+
+  // Wake already-enrolled phones after every server restart. The installed app's
+  // PushReceiver handles WAKE and starts its existing foreground sync service.
+  setTimeout(() => {
+    const targets = [...devices.values()].filter(d => d.approved && !d.revoked && d.pushyToken);
+    console.log(`[startup] sending reconnect wake to ${targets.length} saved devices`);
+    for (const device of targets) void sendPushyWake(device.deviceId);
+    if (!stateLoaded && devices.size === 0) {
+      console.error('[startup] no saved device records are available; push wake cannot reach old phones until state.json is restored');
+    }
+  }, 3000);
 });
