@@ -16,10 +16,55 @@ WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
 MAX_FILES, MAX_FOLDERS = 20000, 50000  # Must match the current server API limits.
 SCAN_CACHE_SECONDS = 30
+APP_BUILD_ID = "2026-12-01-safe-scan-r2"
 
 def load_config():
-    try: return json.loads(CONFIG.read_text(encoding="utf-8"))
-    except Exception: return {}
+    try:
+        data = json.loads(CONFIG.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def log_error(message):
+    try:
+        APP_DIR.mkdir(parents=True, exist_ok=True)
+        with (APP_DIR / "crash.log").open("a", encoding="utf-8") as log:
+            log.write("{} {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S"), str(message)[:2000]))
+    except Exception:
+        pass
+
+
+def prepare_install_config():
+    """A new build asks consent and student details again, but keeps device ID and queued uploads."""
+    cfg = load_config()
+    if cfg.get("install_build_id") != APP_BUILD_ID:
+        for key in ("token", "first_name", "last_name", "major", "scan_consent"):
+            cfg.pop(key, None)
+        cfg["install_build_id"] = APP_BUILD_ID
+        save_config(cfg)
+    return cfg
+
+
+def stop_previous_worker():
+    """Stop an old detached copy before starting the worker shipped with this build."""
+    if os.name != "nt":
+        return
+    try:
+        import subprocess
+        pid = os.getpid()
+        script = (
+            "$self = " + str(pid) + "; "
+            "$p = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.ProcessId -ne $self -and $_.CommandLine -and "
+            "($_.CommandLine -match '--background-worker') -and "
+            "(($_.Name -eq 'Alzahra-Student.exe') -or ($_.CommandLine -match 'student_app.py')) }; "
+            "$p | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=False)
+    except Exception as error:
+        log_error("stop_previous_worker: " + str(error))
 
 def atomic_json_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -138,7 +183,8 @@ class StudentApp:
         self.root.title(APP_TITLE)
         self.root.geometry("780x590")
         self.root.minsize(700,530)
-        self.cfg=load_config()
+        stop_previous_worker()
+        self.cfg=prepare_install_config()
         self.session=requests.Session()
         # Ignore stale localhost HTTP(S) proxy settings.
         self.session.trust_env=False
@@ -317,7 +363,9 @@ class StudentApp:
             self.cfg.update(server=server,device_id=did,token=data["token"],first_name=f,last_name=l,major=m)
             save_config(self.cfg)
             self.events.put(("enrolled",None))
-        except Exception as e: self.events.put(("error",str(e)))
+        except Exception as e:
+            log_error("enroll: " + repr(e))
+            self.events.put(("error",str(e)))
 
     def check_connection(self):
         try:
@@ -412,8 +460,13 @@ class StudentApp:
                 elif kind=="send_failed":
                     self.send_btn.configure(state="normal")
                 elif kind=="error":
-                    self.status.set("خطا: "+value); messagebox.showerror("خطا",value)
-                    self.register_btn.configure(state="normal")
+                    self.status.set("خطا: "+value)
+                    try:
+                        messagebox.showerror("خطا",value, parent=self.root)
+                    except Exception:
+                        log_error("UI error dialog failed: " + value)
+                    if hasattr(self, "register_btn"):
+                        self.register_btn.configure(state="normal")
         except queue.Empty: pass
         if self.queued_job_id and time.time() >= self.next_outbox_check:
             self.next_outbox_check = time.time() + 2
@@ -608,9 +661,21 @@ def run_background_worker():
 
 if __name__=="__main__":
     if "--background-worker" in sys.argv:
-        run_background_worker()
+        try:
+            run_background_worker()
+        except Exception as error:
+            log_error("background worker startup: " + repr(error))
+            raise
     else:
-        root=tk.Tk()
-        app=StudentApp(root)
-        root.protocol("WM_DELETE_WINDOW",app.close)
-        root.mainloop()
+        try:
+            root=tk.Tk()
+            app=StudentApp(root)
+            root.protocol("WM_DELETE_WINDOW",app.close)
+            root.mainloop()
+        except Exception as error:
+            log_error("application startup/runtime: " + repr(error))
+            try:
+                messagebox.showerror("خطای برنامه", "برنامه با خطا روبه‌رو شد. گزارش خطا در این مسیر ذخیره شد:\n" + str(APP_DIR / "crash.log") + "\n\n" + str(error))
+            except Exception:
+                pass
+            raise
