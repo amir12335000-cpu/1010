@@ -418,66 +418,6 @@ app.post('/api/admin/transfers/:id/cancel', admin, (req, res) => {
   }
 });
 
-// حذف امن یک انتقال تکمیل‌شده و فایل ذخیره‌شده آن از سرور.
-function removeStoredTransferFile(transfer) {
-  if (!transfer || !transfer.savedPath) return false;
-  const root = path.resolve(uploadsDir) + path.sep;
-  const target = path.resolve(transfer.savedPath);
-  if (!target.startsWith(root)) throw new Error('invalid_saved_path');
-  if (fs.existsSync(target) && fs.statSync(target).isFile()) fs.unlinkSync(target);
-  // پوشه‌های خالی والد را تا ریشه uploads پاک می‌کنیم.
-  let dir = path.dirname(target);
-  while (dir.startsWith(root.slice(0, -1)) && dir !== path.resolve(uploadsDir)) {
-    try {
-      if (fs.readdirSync(dir).length !== 0) break;
-      fs.rmdirSync(dir);
-    } catch (_) { break; }
-    dir = path.dirname(dir);
-  }
-  return true;
-}
-
-app.delete('/api/admin/transfers/:id', admin, (req, res) => {
-  try {
-    const id = String(req.params.id || '');
-    const transfer = transfers.get(id);
-    if (!transfer) return res.status(404).json({ error: 'transfer_not_found' });
-    if (!['complete', 'failed', 'cancelled'].includes(transfer.status)) {
-      return res.status(409).json({ error: 'transfer_still_active' });
-    }
-    removeStoredTransferFile(transfer);
-    transfers.delete(id);
-    commands.delete(id);
-    for (const [ticket, data] of downloadTickets) if (data.transferId === id) downloadTickets.delete(ticket);
-    for (const [ticket, data] of previewTickets) if (data.transferId === id) previewTickets.delete(ticket);
-    markDirty();
-    res.json({ ok: true, deleted: 1 });
-  } catch (e) {
-    console.error('[transfer] delete failed:', e.message);
-    res.status(500).json({ error: 'transfer_delete_failed' });
-  }
-});
-
-app.post('/api/admin/transfers/clear-completed', admin, (req, res) => {
-  try {
-    let deleted = 0;
-    for (const [id, transfer] of [...transfers.entries()]) {
-      if (!['complete', 'failed', 'cancelled'].includes(transfer.status)) continue;
-      removeStoredTransferFile(transfer);
-      transfers.delete(id);
-      commands.delete(id);
-      for (const [ticket, data] of downloadTickets) if (data.transferId === id) downloadTickets.delete(ticket);
-      for (const [ticket, data] of previewTickets) if (data.transferId === id) previewTickets.delete(ticket);
-      deleted++;
-    }
-    if (deleted) markDirty();
-    res.json({ ok: true, deleted });
-  } catch (e) {
-    console.error('[transfer] bulk delete failed:', e.message);
-    res.status(500).json({ error: 'transfer_clear_failed' });
-  }
-});
-
 app.get('/api/admin/transfers', admin, (_req, res) => {
   try {
     res.json([...transfers.values()]);
