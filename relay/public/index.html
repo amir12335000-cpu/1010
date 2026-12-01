@@ -222,23 +222,58 @@ async function loadDevices() {
       }
 
       if (d.approved && !d.revoked) {
-        const s = document.createElement('button');
-        s.className = 'secondary';
-        s.textContent = 'نمایش فایل‌های گوشی';
-        s.onclick = async () => {
+        const runSectionScan = async (sectionId, button) => {
           try {
             openFileDevices.add(d.deviceId);
-            s.disabled = true; s.textContent = 'در حال اسکن...';
+            button.disabled = true; button.textContent = 'در حال اسکن...';
             const before = Number(d.filesUpdatedAt || 0);
-            const scan = await api('/api/admin/devices/' + encodeURIComponent(d.deviceId) + '/scan', { method: 'POST', body: '{}' });
+            const scan = await api('/api/admin/devices/' + encodeURIComponent(d.deviceId) + '/scan', {
+              method: 'POST', body: JSON.stringify(sectionId ? { sectionId } : {})
+            });
             if (!scan.commandId) throw new Error('شناسه فرمان اسکن از سرور دریافت نشد.');
             scanNoticeByDevice.delete(d.deviceId);
             scanCommandIds.set(d.deviceId, scan.commandId);
+            fileListCache.delete(d.deviceId);
             await waitForFileList(d.deviceId, el, before, scan.commandId);
           } catch (e) { alert('خطا در اسکن فایل‌ها: ' + e.message); }
-          finally { s.disabled = false; s.textContent = 'نمایش فایل‌های گوشی'; }
+          finally {
+            button.disabled = false;
+            button.textContent = sectionId ? ('اسکن ' + sectionId) : 'نمایش فایل‌های گوشی';
+          }
         };
-        actions.append(s);
+
+        if (d.clientPlatform === 'windows') {
+          const sections = Array.isArray(d.scanSections) ? d.scanSections : [];
+          const sectionTitle = document.createElement('div');
+          sectionTitle.className = 'muted';
+          sectionTitle.textContent = sections.length
+            ? `بخش‌های قابل اسکن: ${sections.length.toLocaleString('fa-IR')} (درایو C خارج از اسکن است)`
+            : 'برای دریافت فهرست بخش‌ها، برنامه ویندوز را باز و درخواست بررسی را تأیید کنید.';
+          actions.append(sectionTitle);
+          if (sections.length) {
+            const sectionSelect = document.createElement('select');
+            sectionSelect.style.maxWidth = '100%';
+            sectionSelect.style.margin = '6px 6px 6px 0';
+            for (const section of sections) {
+              const option = document.createElement('option');
+              option.value = section.id;
+              option.textContent = section.label || section.id;
+              sectionSelect.append(option);
+            }
+            const scanSelected = document.createElement('button');
+            scanSelected.className = 'secondary';
+            scanSelected.textContent = 'اسکن بخش انتخاب‌شده';
+            scanSelected.onclick = () => runSection(sectionSelect.value, scanSelected);
+            actions.append(sectionSelect, scanSelected);
+          }
+        } else {
+          const s = document.createElement('button');
+          s.className = 'secondary';
+          s.textContent = 'نمایش فایل‌های گوشی';
+          s.onclick = () => runSection('', s);
+          actions.append(s);
+        }
+        async function runSection(sectionId, button) { return runSectionScan(sectionId, button); }
 
         const rv = document.createElement('button');
         rv.className = 'danger';

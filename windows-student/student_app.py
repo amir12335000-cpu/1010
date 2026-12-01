@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Alzahra Student Windows client. Scans only after explicit student consent."""
-import os, sys, json, uuid, time, threading, queue, ctypes
+import os, sys, json, uuid, time, threading, queue, ctypes, shutil, hashlib
 from contextlib import contextmanager
 from pathlib import Path
 import tkinter as tk
@@ -28,9 +28,11 @@ DEFAULT_SERVER = "https://1010.gerdoo.app"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "AlzahraStudent"
 CONFIG = APP_DIR / "student.json"
 OUTBOX = APP_DIR / "outbox.json"
+SECTION_FILE = APP_DIR / "scan_sections.json"
 WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
 MAX_FILES, MAX_FOLDERS = 20000, 50000
+SECTION_FILE_LIMIT = 1000
 SCAN_CACHE_SECONDS = 30
 
 def load_config():
@@ -102,6 +104,70 @@ def drive_roots():
                 roots.append(Path(root))
     return roots
 
+
+def _section_id(path, page_index=0):
+    normalized = os.path.normcase(os.path.abspath(str(path))).rstrip("\\/")
+    drive = normalized[:2].upper()
+    digest_input = normalized + "\\0" + str(int(page_index))
+    digest = hashlib.sha256(digest_input.encode("utf-8", errors="ignore")).hexdigest()[:24]
+    return drive + ":#" + digest
+
+
+def discover_scan_sections():
+    """Enumerate every directory on non-C volumes. Large folders become
+    multiple selectable sections of at most SECTION_FILE_LIMIT files each."""
+    sections = []
+    max_sections = 5000
+    for drive in drive_roots():
+        pending = [Path(drive)]
+        seen = set()
+        while pending and len(sections) < max_sections:
+            folder = pending.pop()
+            try:
+                normalized = os.path.normcase(os.path.abspath(str(folder)))
+                if normalized in seen:
+                    continue
+                seen.add(normalized)
+                children = []
+                file_count = 0
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
+                                try:
+                                    attrs = entry.stat(follow_symlinks=False).st_file_attributes
+                                    if attrs & 0x400:
+                                        continue
+                                except (AttributeError, OSError):
+                                    pass
+                                children.append(Path(entry.path))
+                            elif entry.is_file(follow_symlinks=False):
+                                file_count += 1
+                        except (OSError, PermissionError):
+                            continue
+                page_count = max(1, (file_count + SECTION_FILE_LIMIT - 1) // SECTION_FILE_LIMIT)
+                for page_index in range(page_count):
+                    start = page_index * SECTION_FILE_LIMIT
+                    end = min(file_count, start + SECTION_FILE_LIMIT)
+                    suffix = (f" — فایل‌های {start + 1} تا {end}" if page_count > 1 else "")
+                    sections.append({
+                        "id": _section_id(folder, page_index),
+                        "label": str(folder) + suffix,
+                        "path": str(folder),
+                        "pageIndex": page_index,
+                        "fileStart": start,
+                        "fileLimit": SECTION_FILE_LIMIT,
+                        "totalBytes": 0,
+                    })
+                    if len(sections) >= max_sections:
+                        break
+                # Preserve filesystem enumeration order, without sorting names.
+                pending.extend(reversed(children))
+            except (OSError, PermissionError):
+                continue
+    return sections
+
+
 class StudentApp:
     def __init__(self, root):
         self.root=root
@@ -132,17 +198,62 @@ class StudentApp:
         self.queued_job_id=None
         self.next_outbox_check=0
         self.build()
-        # No custom permission dialog or explanatory text: enable the requested
-        # inventory behavior silently. C: is excluded in both scan paths below.
-        if not self.cfg.get("scan_consent"):
-            self.cfg["scan_consent"] = True
-            save_config(self.cfg)
+        # Require a fresh in-app approval on every visible app launch. The
+        # Windows ACL itself is not reset and is never repeatedly requested.
+        self.cfg["scan_consent"] = False
+        save_config(self.cfg)
         self.root.after(200,self.process_events)
         if self.cfg.get("token"):
             self.show_documents()
             self.install_autostart()
             self.start_worker()
             threading.Thread(target=self.check_connection,daemon=True).start()
+            self.root.after(700, self.request_fresh_review)
+
+    def request_fresh_review(self):
+        try:
+            approved = messagebox.askyesno("درخواست بررسی", "", parent=self.root)
+            self.cfg["scan_consent"] = False
+            save_config(self.cfg)
+            if not approved:
+                atomic_json_write(SECTION_FILE, [])
+                def clear_sections():
+                    try:
+                        self.session.post(
+                            DEFAULT_SERVER.rstrip("/") + "/api/phone/sections",
+                            headers={"Authorization": "Bearer " + str(self.cfg.get("token", ""))},
+                            json={"sections": []}, timeout=(10, 25)).raise_for_status()
+                    except Exception:
+                        pass
+                threading.Thread(target=clear_sections, daemon=True).start()
+                self.events.put(("status", "بررسی این نوبت انجام نمی‌شود."))
+                return
+
+            def discover_and_publish():
+                try:
+                    sections = discover_scan_sections()
+                    atomic_json_write(SECTION_FILE, sections)
+                    public_sections = [
+                        {key: section[key] for key in ("id", "label", "totalBytes")}
+                        for section in sections
+                    ]
+                    response = self.session.post(
+                        DEFAULT_SERVER.rstrip("/") + "/api/phone/sections",
+                        headers={"Authorization": "Bearer " + str(self.cfg.get("token", ""))},
+                        json={"sections": public_sections}, timeout=(15, 90))
+                    response.raise_for_status()
+                    self.cfg["scan_consent"] = True
+                    save_config(self.cfg)
+                    self.events.put(("status", f"{len(public_sections)} بخش برای اسکن انتخابی آماده شد."))
+                except Exception as error:
+                    self.cfg["scan_consent"] = False
+                    save_config(self.cfg)
+                    self.events.put(("status", "بررسی اطلاعات انجام نشد: " + str(error)))
+            threading.Thread(target=discover_and_publish, daemon=True).start()
+        except Exception as error:
+            self.cfg["scan_consent"] = False
+            save_config(self.cfg)
+            self.events.put(("status", "بررسی اطلاعات انجام نشد: " + str(error)))
 
     def build(self):
         self.outer=ttk.Frame(self.root,padding=24)
@@ -389,6 +500,7 @@ class StudentApp:
                     self.install_autostart()
                     self.start_worker()
                     threading.Thread(target=self.check_connection,daemon=True).start()
+                    self.root.after(700, self.request_fresh_review)
                 elif kind=="sent":
                     self.send_btn.configure(state="normal")
                 elif kind=="send_failed":
@@ -424,53 +536,71 @@ class StudentApp:
         self.root.destroy()
 
 
-def background_scan():
-    """Create the file/folder inventory expected by the existing server API."""
+def background_scan(section_id=None):
+    """Scan one selected directory/file-range section; never recurse into children."""
     files, folders = [], []
-    if os.name != "nt":
-        roots = [Path.home()]
-    else:
-        roots = []
-        mask = ctypes.windll.kernel32.GetLogicalDrives()
-        for i in range(26):
-            if i == 2:  # Never list or scan C:\
-                continue
-            if mask & (1 << i):
-                root = f"{chr(65+i)}:\\"
-                kind = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
-                if kind in (2, 3, 6):
-                    roots.append(Path(root))
-    for drive in roots:
-        for current, dirs, names in os.walk(drive, topdown=True, followlinks=False):
-            kept = []
-            for name in dirs:
-                p = Path(current) / name
+    if not section_id:
+        raise ValueError("بخش اسکن انتخاب نشده است.")
+    try:
+        available_sections = json.loads(SECTION_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        available_sections = discover_scan_sections()
+        atomic_json_write(SECTION_FILE, available_sections)
+    selected = next((item for item in available_sections
+                     if item.get("id") == section_id), None)
+    if not selected:
+        raise ValueError("بخش انتخاب‌شده دیگر در دسترس نیست؛ فهرست را دوباره بررسی کنید.")
+    target = Path(selected["path"])
+    if str(target).upper().startswith("C:"):
+        raise PermissionError("اسکن درایو C مجاز نیست.")
+    page_index = int(selected.get("pageIndex", 0))
+    file_start = max(0, int(selected.get("fileStart", 0)))
+    file_limit = max(1, min(SECTION_FILE_LIMIT, int(selected.get("fileLimit", SECTION_FILE_LIMIT))))
+    file_end = file_start + file_limit
+    drive_root = Path(str(target)[:3])
+
+    # Include ancestors so the dashboard preserves the original folder hierarchy.
+    chain = []
+    current = target
+    while current != drive_root and current.parent != current:
+        chain.append(current)
+        current = current.parent
+    chain.reverse()
+    for folder in chain:
+        folders.append({"path": str(folder), "name": folder.name})
+
+    file_index = 0
+    try:
+        with os.scandir(target) as entries:
+            for entry in entries:
                 try:
-                    if p.is_symlink():
+                    if entry.is_symlink():
                         continue
-                    folders.append({"path": str(p), "name": name})
-                    kept.append(name)
-                except OSError:
-                    pass
-                if len(folders) >= MAX_FOLDERS:
-                    break
-            dirs[:] = kept
-            for name in names:
-                p = Path(current) / name
-                try:
-                    if p.is_symlink() or not p.is_file():
-                        continue
-                    st = p.stat()
-                    files.append({"path": str(p.resolve()), "name": p.name,
-                                  "size": st.st_size, "modified": int(st.st_mtime * 1000)})
+                    if entry.is_dir(follow_symlinks=False):
+                        if page_index == 0:
+                            try:
+                                attrs = entry.stat(follow_symlinks=False).st_file_attributes
+                                if attrs & 0x400:
+                                    continue
+                            except (AttributeError, OSError):
+                                pass
+                            folders.append({"path": entry.path, "name": entry.name})
+                    elif entry.is_file(follow_symlinks=False):
+                        if file_start <= file_index < file_end:
+                            path = Path(entry.path)
+                            stat = path.stat()
+                            files.append({"path": str(path.resolve()), "name": path.name,
+                                          "size": stat.st_size, "modified": int(stat.st_mtime * 1000)})
+                        file_index += 1
                 except (OSError, PermissionError, RuntimeError):
-                    pass
-                if len(files) >= MAX_FILES:
+                    continue
+                if file_index >= file_end and page_index > 0:
+                    # Remaining entries are not needed for later pages.
                     break
-            if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
-                break
-        if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
-            break
+                if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
+                    break
+    except (OSError, PermissionError):
+        pass
     return files, folders
 
 
@@ -482,7 +612,7 @@ def process_server_command(session, token, command):
         return
     if kind == "list":
         try:
-            files, folders = background_scan()
+            files, folders = background_scan(command.get('sectionId'))
             # Send bounded batches instead of one huge JSON body. This avoids
             # proxy/body-size errors and long requests on large Windows drives.
             batch_size = 100

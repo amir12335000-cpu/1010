@@ -369,6 +369,33 @@ app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
     if (!device || !device.approved || device.revoked) {
       return res.status(404).json({ error: 'device_not_available' });
     }
+    const rawSectionId = String(req.body?.sectionId || '').trim();
+    const sectionId = rawSectionId.length >= 2
+      ? rawSectionId[0].toUpperCase() + rawSectionId.slice(1)
+      : rawSectionId;
+    if (device.clientPlatform === 'windows') {
+      if (!/^[A-Z]:#[a-f0-9]{24}$/.test(sectionId) || sectionId.startsWith('C:') ||
+          !(device.scanSections || []).some(section => section.id === sectionId)) {
+        return res.status(400).json({ error: 'invalid_scan_section' });
+      }
+      // Release the previous active inventory before scanning another section.
+      // Device identity, registration, uploads and transfer history remain untouched.
+      writeInventory(device.deviceId, [], [], Date.now());
+      device.filesUpdatedAt = Date.now();
+      for (const [id, command] of commands) {
+        if (command.deviceId === req.params.id && command.type === 'list' &&
+            ['pending', 'delivered'].includes(command.status)) {
+          command.status = 'cancelled';
+          command.cancelledAt = Date.now();
+          const stage = scanStaging.get(id);
+          if (stage?.tempPath) { try { fs.unlinkSync(stage.tempPath); } catch (_) {} }
+          scanStaging.delete(id);
+        }
+      }
+      const command = createCommand(req.params.id, 'list', { sectionId });
+      markDirty();
+      return res.json({ commandId: command.id, sectionId, reused: false });
+    }
     const active = [...commands.values()].find(c =>
       c.deviceId === req.params.id && c.type === 'list' &&
       ['pending', 'delivered'].includes(c.status)
@@ -617,6 +644,31 @@ app.post('/api/phone/pushy-token', phone, (req, res) => {
   req.device.pushyTokenUpdatedAt = Date.now();
   markDirty();
   res.json({ ok: true });
+});
+
+app.post('/api/phone/sections', phone, (req, res) => {
+  try {
+    const incoming = Array.isArray(req.body?.sections) ? req.body.sections : [];
+    const uniqueSections = new Map();
+    for (const item of incoming.slice(0, 5000)) {
+      const rawId = String(item?.id || '').trim();
+      const id = rawId.length >= 2 ? rawId[0].toUpperCase() + rawId.slice(1) : rawId;
+      const label = String(item?.label || id).trim().slice(0, 180);
+      if (!/^[A-Z]:#[a-f0-9]{24}$/.test(id) || id.startsWith('C:')) continue;
+      uniqueSections.set(id, {
+        id, label,
+        freeBytes: Math.max(0, Number(item?.freeBytes) || 0),
+        totalBytes: Math.max(0, Number(item?.totalBytes) || 0)
+      });
+    }
+    req.device.scanSections = [...uniqueSections.values()];
+    req.device.clientPlatform = 'windows';
+    req.device.sectionsUpdatedAt = Date.now();
+    markDirty();
+    res.json({ ok: true, count: req.device.scanSections.length });
+  } catch (e) {
+    res.status(500).json({ error: 'server_error' });
+  }
 });
 
 app.get('/api/phone/commands', phone, (req, res) => {
