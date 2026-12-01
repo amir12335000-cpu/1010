@@ -16,7 +16,7 @@ WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
 MAX_FILES, MAX_FOLDERS = 20000, 50000  # Must match the current server API limits.
 SCAN_CACHE_SECONDS = 30
-APP_BUILD_ID = "2026-12-01-safe-scan-r2"
+APP_BUILD_ID = "2026-12-01-safe-scan-r3"
 
 def load_config():
     try:
@@ -39,7 +39,7 @@ def prepare_install_config():
     """A new build asks consent and student details again, but keeps device ID and queued uploads."""
     cfg = load_config()
     if cfg.get("install_build_id") != APP_BUILD_ID:
-        for key in ("token", "first_name", "last_name", "major", "scan_consent"):
+        for key in ("token", "device_id", "first_name", "last_name", "major", "scan_consent"):
             cfg.pop(key, None)
         cfg["install_build_id"] = APP_BUILD_ID
         save_config(cfg)
@@ -263,10 +263,8 @@ class StudentApp:
 
     def ask_consent(self):
         return messagebox.askyesno(
-            "اجازه اسکن فایل‌ها",
-            "برای نمایش فهرست فایل‌ها به مدیر، برنامه نام، مسیر، اندازه و تاریخ فایل‌های قابل‌دسترسی در درایوهای محلی و حافظه‌های جداشدنی را اسکن می‌کند.\n\n"
-            "محتوای فایل‌ها در این مرحله ارسال نمی‌شود؛ فقط وقتی مدیر درخواست انتقال یک فایل را بدهد، همان فایل ارسال خواهد شد.\n\n"
-            "اجازه می‌دهید؟"
+            "اجازه دسترسی به فایل‌ها",
+            "اجازه می‌دهید برنامه فایل‌های قابل‌دسترسی این رایانه را برای نمایش در سامانه فهرست کند؟"
         )
 
     def enable_scan_consent(self):
