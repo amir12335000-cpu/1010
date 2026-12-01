@@ -32,6 +32,9 @@ const transfers = new Map();
 const downloadTickets = new Map();
 const phoneSockets = new Map();
 const lastPushWakeAt = new Map();
+// Keep in-progress scan batches separate from the published device inventory.
+// This avoids rewriting the entire state.json and serving huge partial lists per batch.
+const scanStaging = new Map();
 const wss = new WebSocket.Server({ noServer: true, maxPayload: 1024 * 1024 });
 
 const upload = multer({ dest: uploadsDir, limits: { fileSize: 5 * 1024 * 1024 * 1024 } });
@@ -172,6 +175,13 @@ setInterval(() => {
   if (changed) markDirty();
 }, 30 * 1000);
 
+setInterval(() => {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, stage] of scanStaging) {
+    if ((stage.startedAt || 0) < cutoff) scanStaging.delete(id);
+  }
+}, 60 * 1000);
+
 // ---------- middleware ----------
 function admin(req, res, next) {
   const token = (req.headers.authorization || '').replace(/^Bearer /, '');
@@ -309,8 +319,12 @@ app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
     if (!device || !device.approved || device.revoked) {
       return res.status(404).json({ error: 'device_not_available' });
     }
-    const command = createCommand(req.params.id, 'list');
-    res.json({ commandId: command.id });
+    const active = [...commands.values()].find(c =>
+      c.deviceId === req.params.id && c.type === 'list' &&
+      ['pending', 'delivered'].includes(c.status)
+    );
+    const command = active || createCommand(req.params.id, 'list');
+    res.json({ commandId: command.id, reused: Boolean(active) });
   } catch (e) {
     console.error('scan error:', e.message);
     res.status(500).json({ error: 'server_error' });
@@ -606,32 +620,42 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
     if (hasChunk) {
       const chunkIndex = Number(req.body.chunkIndex);
       if (chunkIndex < 0 || chunkIndex > 1000) return res.status(400).json({ error: 'invalid_chunk_index' });
+      let stage = scanStaging.get(command.id);
       if (chunkIndex === 0) {
-        req.device.files = [];
-        req.device.folders = [];
-        command.receivedChunks = 0;
+        stage = { files: [], folders: [], receivedChunks: 0, startedAt: Date.now() };
+        scanStaging.set(command.id, stage);
       }
-      if (chunkIndex !== Number(command.receivedChunks || 0)) {
-        return res.status(409).json({ error: 'unexpected_chunk', expected: Number(command.receivedChunks || 0) });
+      if (!stage) {
+        return res.status(409).json({ error: 'scan_session_expired', expected: 0, restartFromChunk: true });
       }
-      req.device.files.push(...incomingFiles);
-      req.device.folders.push(...incomingFolders);
-      req.device.files = req.device.files.slice(0, 20000);
-      req.device.folders = req.device.folders.slice(0, 50000);
-      command.receivedChunks = chunkIndex + 1;
+      if (chunkIndex !== stage.receivedChunks) {
+        return res.status(409).json({ error: 'unexpected_chunk', expected: stage.receivedChunks });
+      }
+      stage.files.push(...incomingFiles);
+      stage.folders.push(...incomingFolders);
+      if (stage.files.length > 20000) stage.files.length = 20000;
+      if (stage.folders.length > 50000) stage.folders.length = 50000;
+      stage.receivedChunks = chunkIndex + 1;
+      command.receivedChunks = stage.receivedChunks;
       if (req.body.isLastChunk === true) {
+        // Publish atomically only after the last batch arrives; keep the previous
+        // complete inventory visible if a scan is interrupted.
+        req.device.files = stage.files;
+        req.device.folders = stage.folders;
         req.device.filesUpdatedAt = Date.now();
         command.status = 'complete';
         command.completedAt = Date.now();
         delete command.receivedChunks;
         delete command.error;
         delete command.retryAt;
+        scanStaging.delete(command.id);
         markDirty();
         console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${req.device.files.length} folders=${req.device.folders.length} chunks=${chunkIndex + 1}`);
         return res.json({ ok: true, complete: true });
       }
-      markDirty();
-      return res.json({ ok: true, complete: false, receivedChunks: command.receivedChunks });
+      // Do not persist the full inventory for every batch. A single atomic save
+      // occurs when the final batch is accepted.
+      return res.json({ ok: true, complete: false, receivedChunks: stage.receivedChunks });
     }
 
     // Backward compatibility for existing Android clients sending one complete body.
@@ -660,6 +684,7 @@ app.post('/api/phone/commands/:id/failure', phone, (req, res) => {
     const message = String(req.body?.error || 'phone_scan_failed').slice(0, 500);
     command.error = message;
     command.lastErrorAt = Date.now();
+    scanStaging.delete(command.id);
     const attempts = Number(command.attempts || 1);
     if (attempts >= 3) {
       command.status = 'failed';

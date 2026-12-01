@@ -275,19 +275,18 @@ function currentDeviceElement(id, fallback) {
 }
 
 async function waitForFileList(id, el, previousUpdatedAt, commandId) {
-  const deadline = Date.now() + 120000;
+  const deadline = Date.now() + 10 * 60 * 1000;
   let latest = fileListCache.get(id) || null;
   while (Date.now() < deadline) {
+    // Command status is a tiny response. Avoid repeatedly downloading the entire
+    // (potentially tens of thousands of entries) inventory while batches arrive.
     const status = await api('/api/admin/commands/' + encodeURIComponent(commandId));
-    latest = await api('/api/admin/devices/' + encodeURIComponent(id) + '/files');
-    fileListCache.set(id, latest);
-    const target = currentDeviceElement(id, el);
-    if (target) renderFiles(id, target, latest);
     if (status.status === 'complete') {
       scanCommandIds.delete(id);
       scanNoticeByDevice.delete(id);
       latest = await api('/api/admin/devices/' + encodeURIComponent(id) + '/files');
       fileListCache.set(id, latest);
+      const target = currentDeviceElement(id, el);
       if (target) renderFiles(id, target, latest);
       return;
     }
