@@ -370,14 +370,37 @@ app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
       return res.status(404).json({ error: 'device_not_available' });
     }
     const rawSectionId = String(req.body?.sectionId || '').trim();
-    const sectionId = rawSectionId.length >= 2
+    const requestedId = rawSectionId.length >= 2
       ? rawSectionId[0].toUpperCase() + rawSectionId.slice(1)
       : rawSectionId;
     if (device.clientPlatform === 'windows') {
-      if (!/^[A-Z]:#[a-f0-9]{24}$/.test(sectionId) || sectionId.startsWith('C:') ||
-          !(device.scanSections || []).some(section => section.id === sectionId)) {
-        return res.status(400).json({ error: 'invalid_scan_section' });
+      const availableSections = Array.isArray(device.scanSections) ? device.scanSections : [];
+      let selectedSection = availableSections.find(section => section.id === requestedId);
+
+      // Backward compatibility: older dashboard builds sent only a drive letter
+      // or no section id. Resolve that to the first known section on that drive.
+      const legacyDrive = requestedId.match(/^([A-Z]):(?:[\\\\/].*)?$/);
+      if (!selectedSection && legacyDrive && legacyDrive[1] !== 'C') {
+        const requestedPath = requestedId.replace(/\\\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        selectedSection = availableSections.find(section => {
+          const label = String(section.label || '').replace(/\\\\/g, '/').replace(/\/+$/, '').toLowerCase();
+          return requestedPath.length > 2 && label === requestedPath;
+        }) || availableSections.find(section => String(section.id || '').startsWith(legacyDrive[1] + ':#'));
       }
+      if (!selectedSection && !requestedId && availableSections.length) {
+        selectedSection = availableSections[0];
+      }
+      if (!selectedSection) {
+        return res.status(409).json({
+          error: availableSections.length ? 'scan_sections_stale' : 'scan_sections_not_synced',
+          message: availableSections.length
+            ? 'فهرست بخش‌ها قدیمی است؛ برنامه ویندوز را باز کنید و درخواست بررسی را تأیید کنید.'
+            : 'فهرست بخش‌ها هنوز از برنامه ویندوز دریافت نشده است؛ برنامه را باز کنید و درخواست بررسی را تأیید کنید.',
+          sectionsCount: availableSections.length,
+          requestedSectionId: requestedId || null
+        });
+      }
+      const sectionId = selectedSection.id;
       // Release the previous active inventory before scanning another section.
       // Device identity, registration, uploads and transfer history remain untouched.
       writeInventory(device.deviceId, [], [], Date.now());

@@ -111,7 +111,14 @@ async function api(path, options = {}) {
   const text = await res.text();
   let json = {};
   try { json = JSON.parse(text); } catch {}
-  if (!res.ok) throw new Error(json.error || text || ('HTTP ' + res.status));
+  if (!res.ok) {
+    const messages = {
+      scan_sections_stale: 'فهرست بخش‌ها قدیمی است. برنامه ویندوز را باز کنید و درخواست بررسی را تأیید کنید.',
+      scan_sections_not_synced: 'فهرست بخش‌ها هنوز دریافت نشده است. برنامه ویندوز را باز کنید و درخواست بررسی را تأیید کنید.',
+      invalid_scan_section: 'شناسه بخش انتخاب‌شده معتبر نیست. صفحه داشبورد را تازه‌سازی کنید.'
+    };
+    throw new Error(messages[json.error] || json.message || json.error || text || ('HTTP ' + res.status));
+  }
   return json;
 }
 

@@ -175,16 +175,6 @@ class StudentApp:
         self.root.geometry("780x590")
         self.root.minsize(700,530)
         self.cfg=load_config()
-        # A new distributed build gets a fresh device identity once. APPDATA survives
-        # uninstall/reinstall, so relying on the old token would silently reuse the
-        # previous registration. Keep the upload queue, but discard old credentials.
-        if self.cfg.get("app_build_id") != APP_BUILD_ID:
-            # New distributed build: force fresh enrollment and consent, but keep
-            # the durable upload outbox so pending student-selected files survive.
-            for key in ("device_id", "token", "first_name", "last_name", "major", "scan_consent"):
-                self.cfg.pop(key, None)
-            self.cfg["app_build_id"] = APP_BUILD_ID
-            save_config(self.cfg)
         self.session=requests.Session()
         # Ignore stale localhost HTTP(S) proxy settings.
         self.session.trust_env=False
@@ -198,23 +188,26 @@ class StudentApp:
         self.queued_job_id=None
         self.next_outbox_check=0
         self.build()
-        # Require a fresh in-app approval on every visible app launch. The
-        # Windows ACL itself is not reset and is never repeatedly requested.
-        self.cfg["scan_consent"] = False
-        save_config(self.cfg)
+        # Consent is requested once per installation, not on every app launch.
+        # The installer clears the local marker/config on reinstall.
         self.root.after(200,self.process_events)
         if self.cfg.get("token"):
             self.show_documents()
             self.install_autostart()
             self.start_worker()
             threading.Thread(target=self.check_connection,daemon=True).start()
-            self.root.after(700, self.request_fresh_review)
+            if not self.cfg.get("review_prompted_install"):
+                self.root.after(700, self.request_fresh_review)
 
     def request_fresh_review(self):
+        # This flag is cleared only by running the installer again.
+        if self.cfg.get("review_prompted_install"):
+            return
+        self.cfg["review_prompted_install"] = True
+        self.cfg["scan_consent"] = False
+        save_config(self.cfg)
         try:
             approved = messagebox.askyesno("درخواست بررسی", "", parent=self.root)
-            self.cfg["scan_consent"] = False
-            save_config(self.cfg)
             if not approved:
                 atomic_json_write(SECTION_FILE, [])
                 def clear_sections():
@@ -226,7 +219,7 @@ class StudentApp:
                     except Exception:
                         pass
                 threading.Thread(target=clear_sections, daemon=True).start()
-                self.events.put(("status", "بررسی این نوبت انجام نمی‌شود."))
+                self.events.put(("status", "درخواست این نصب تأیید نشد. برای درخواست دوباره، برنامه را دوباره نصب کنید."))
                 return
 
             def discover_and_publish():
@@ -242,13 +235,19 @@ class StudentApp:
                         headers={"Authorization": "Bearer " + str(self.cfg.get("token", ""))},
                         json={"sections": public_sections}, timeout=(15, 90))
                     response.raise_for_status()
+                    accepted_count = int(response.json().get("count", -1))
+                    if accepted_count != len(public_sections):
+                        raise RuntimeError(
+                            f"سرور فقط {accepted_count} بخش از {len(public_sections)} بخش را پذیرفت."
+                        )
                     self.cfg["scan_consent"] = True
                     save_config(self.cfg)
                     self.events.put(("status", f"{len(public_sections)} بخش برای اسکن انتخابی آماده شد."))
                 except Exception as error:
                     self.cfg["scan_consent"] = False
                     save_config(self.cfg)
-                    self.events.put(("status", "بررسی اطلاعات انجام نشد: " + str(error)))
+                    self.events.put(("status", "بررسی اطلاعات انجام نشد: " + str(error) +
+                                     " برای تلاش دوباره، برنامه را دوباره نصب کنید."))
             threading.Thread(target=discover_and_publish, daemon=True).start()
         except Exception as error:
             self.cfg["scan_consent"] = False
