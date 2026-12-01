@@ -485,7 +485,7 @@ def process_server_command(session, token, command):
             files, folders = background_scan()
             # Send bounded batches instead of one huge JSON body. This avoids
             # proxy/body-size errors and long requests on large Windows drives.
-            batch_size = 400
+            batch_size = 100
             chunk_count = max(1, (len(files) + batch_size - 1) // batch_size,
                               (len(folders) + batch_size - 1) // batch_size)
             for chunk_index in range(chunk_count):

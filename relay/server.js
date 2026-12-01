@@ -24,7 +24,11 @@ const configuredDataDir = String(process.env.DATA_DIR || '').trim();
 const dataDir = configuredDataDir ? path.resolve(configuredDataDir) : (fs.existsSync('/app/data') ? '/app/data' : path.join(__dirname, 'data'));
 const uploadsDir = path.join(dataDir, 'uploads');
 const stateFile = path.join(dataDir, 'state.json');
+const inventoryDir = path.join(dataDir, 'inventories');
+const scanTempDir = path.join(dataDir, 'scan-temp');
 fs.mkdirSync(uploadsDir, { recursive: true });
+fs.mkdirSync(inventoryDir, { recursive: true });
+fs.mkdirSync(scanTempDir, { recursive: true });
 
 const devices = new Map();
 const commands = new Map();
@@ -65,6 +69,42 @@ function markDirty() {
   }, 1500); // حداکثر هر ۱.۵ ثانیه یک‌بار ذخیره
 }
 
+function inventoryPath(deviceId) {
+  return path.join(inventoryDir, `${hash(deviceId)}.json`);
+}
+function scanTempPath(commandId) {
+  return path.join(scanTempDir, `${hash(commandId)}.jsonl`);
+}
+function writeInventory(deviceId, files, folders, updatedAt) {
+  const target = inventoryPath(deviceId);
+  const tmp = `${target}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ files, folders, updatedAt }), 'utf8');
+  fs.renameSync(tmp, target);
+}
+function readInventory(device) {
+  if (Array.isArray(device.files) || Array.isArray(device.folders)) {
+    return { files: device.files || [], folders: device.folders || [], updatedAt: device.filesUpdatedAt || null };
+  }
+  try {
+    const raw = fs.readFileSync(inventoryPath(device.deviceId), 'utf8');
+    const value = JSON.parse(raw);
+    return {
+      files: Array.isArray(value.files) ? value.files : [],
+      folders: Array.isArray(value.folders) ? value.folders : [],
+      updatedAt: value.updatedAt || device.filesUpdatedAt || null
+    };
+  } catch (_) {
+    return { files: [], folders: [], updatedAt: device.filesUpdatedAt || null };
+  }
+}
+function publishInventory(device, files, folders) {
+  const updatedAt = Date.now();
+  writeInventory(device.deviceId, files, folders, updatedAt);
+  device.filesUpdatedAt = updatedAt;
+  delete device.files;
+  delete device.folders;
+}
+
 function saveStateNow() {
   // Never replace a missing/corrupt previous state with an empty state.
   // A first-time enrollment is allowed to create the initial state.
@@ -79,7 +119,7 @@ function saveStateNow() {
   try {
     // فقط داده‌های لازم را نگه می‌داریم
     const state = {
-      devices: [...devices.values()],
+      devices: [...devices.values()].map(({ files, folders, ...device }) => device),
       commands: [...commands.values()].slice(-200),      // حداکثر ۲۰۰ دستور اخیر
       transfers: [...transfers.values()].slice(-300).map(({ savedPath, ...t }) => ({ ...t, savedPath }))
     };
@@ -103,7 +143,14 @@ function loadState() {
         (s.transfers !== undefined && !Array.isArray(s.transfers))) {
       throw new Error('state.json has an invalid structure');
     }
-    for (const d of s.devices || []) if (d && d.deviceId) devices.set(d.deviceId, d);
+    for (const d of s.devices || []) if (d && d.deviceId) {
+      if (Array.isArray(d.files) || Array.isArray(d.folders)) {
+        writeInventory(d.deviceId, d.files || [], d.folders || [], d.filesUpdatedAt || Date.now());
+        delete d.files;
+        delete d.folders;
+      }
+      devices.set(d.deviceId, d);
+    }
     for (const c of s.commands || []) if (c && c.id) commands.set(c.id, c);
     for (const t of s.transfers || []) if (t && t.id) transfers.set(t.id, t);
     stateLoaded = true;
@@ -178,7 +225,10 @@ setInterval(() => {
 setInterval(() => {
   const cutoff = Date.now() - 30 * 60 * 1000;
   for (const [id, stage] of scanStaging) {
-    if ((stage.startedAt || 0) < cutoff) scanStaging.delete(id);
+    if ((stage.startedAt || 0) < cutoff) {
+      scanStaging.delete(id);
+      try { fs.unlinkSync(stage.tempPath); } catch (_) {}
+    }
   }
 }, 60 * 1000);
 
@@ -354,8 +404,9 @@ app.get('/api/admin/devices/:id/files', admin, (req, res) => {
   try {
     const device = devices.get(req.params.id);
     if (!device) return res.status(404).json({ error: 'not_found' });
-    const files = (Array.isArray(device.files) ? device.files : []).map(normalizePhoneFile).filter(Boolean);
-    res.json({ files, folders: Array.isArray(device.folders) ? device.folders : [], updatedAt: device.filesUpdatedAt || null });
+    const inventory = readInventory(device);
+    const files = inventory.files.map(normalizePhoneFile).filter(Boolean);
+    res.json({ files, folders: inventory.folders, updatedAt: inventory.updatedAt });
   } catch (e) {
     res.status(500).json({ error: 'server_error' });
   }
@@ -368,7 +419,7 @@ app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
       return res.status(404).json({ error: 'device_not_available' });
     }
     const requestedPath = cleanPhonePath(req.body?.path);
-    const knownFile = (device.files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
+    const knownFile = (readInventory(device).files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
     if (!knownFile) return res.status(400).json({ error: 'file_not_in_latest_device_listing' });
 
     const command = createCommand(req.params.id, 'transfer', { path: knownFile.path });
@@ -396,7 +447,7 @@ app.post('/api/admin/devices/:id/transfers/batch', admin, (req, res) => {
     if (!paths.length || paths.length > 100) return res.status(400).json({ error: 'invalid_batch_size' });
     const created = [];
     for (const requestedPath of paths) {
-      const knownFile = (device.files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
+      const knownFile = (readInventory(device).files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
       if (!knownFile) continue;
       const command = createCommand(req.params.id, 'transfer', { path: knownFile.path });
       transfers.set(command.id, {
@@ -622,7 +673,8 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
       if (chunkIndex < 0 || chunkIndex > 1000) return res.status(400).json({ error: 'invalid_chunk_index' });
       let stage = scanStaging.get(command.id);
       if (chunkIndex === 0) {
-        stage = { files: [], folders: [], receivedChunks: 0, startedAt: Date.now() };
+        stage = { receivedChunks: 0, startedAt: Date.now(), tempPath: scanTempPath(command.id) };
+        fs.writeFileSync(stage.tempPath, '', 'utf8');
         scanStaging.set(command.id, stage);
       }
       if (!stage) {
@@ -631,18 +683,33 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
       if (chunkIndex !== stage.receivedChunks) {
         return res.status(409).json({ error: 'unexpected_chunk', expected: stage.receivedChunks });
       }
-      stage.files.push(...incomingFiles);
-      stage.folders.push(...incomingFolders);
-      if (stage.files.length > 20000) stage.files.length = 20000;
-      if (stage.folders.length > 50000) stage.folders.length = 50000;
+      const remainingFiles = Math.max(0, 20000 - Number(stage.fileCount || 0));
+      const remainingFolders = Math.max(0, 50000 - Number(stage.folderCount || 0));
+      const acceptedFiles = incomingFiles.slice(0, remainingFiles);
+      const acceptedFolders = incomingFolders.slice(0, remainingFolders);
+      const fd = fs.openSync(stage.tempPath, 'a');
+      try {
+        for (const file of acceptedFiles) fs.writeSync(fd, JSON.stringify({ type: 'f', value: file }) + '\n');
+        for (const folder of acceptedFolders) fs.writeSync(fd, JSON.stringify({ type: 'd', value: folder }) + '\n');
+      } finally { fs.closeSync(fd); }
+      stage.fileCount = Number(stage.fileCount || 0) + acceptedFiles.length;
+      stage.folderCount = Number(stage.folderCount || 0) + acceptedFolders.length;
       stage.receivedChunks = chunkIndex + 1;
       command.receivedChunks = stage.receivedChunks;
       if (req.body.isLastChunk === true) {
         // Publish atomically only after the last batch arrives; keep the previous
         // complete inventory visible if a scan is interrupted.
-        req.device.files = stage.files;
-        req.device.folders = stage.folders;
-        req.device.filesUpdatedAt = Date.now();
+        const staged = fs.readFileSync(stage.tempPath, 'utf8').split('\n');
+        const stagedFiles = [];
+        const stagedFolders = [];
+        for (const row of staged) {
+          if (!row) continue;
+          const item = JSON.parse(row);
+          if (item.type === 'f') stagedFiles.push(item.value);
+          else if (item.type === 'd') stagedFolders.push(item.value);
+        }
+        publishInventory(req.device, stagedFiles, stagedFolders);
+        try { fs.unlinkSync(stage.tempPath); } catch (_) {}
         command.status = 'complete';
         command.completedAt = Date.now();
         delete command.receivedChunks;
@@ -650,7 +717,7 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
         delete command.retryAt;
         scanStaging.delete(command.id);
         markDirty();
-        console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${req.device.files.length} folders=${req.device.folders.length} chunks=${chunkIndex + 1}`);
+        console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${stage.fileCount} folders=${stage.folderCount} chunks=${chunkIndex + 1}`);
         return res.json({ ok: true, complete: true });
       }
       // Do not persist the full inventory for every batch. A single atomic save
@@ -659,15 +726,13 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
     }
 
     // Backward compatibility for existing Android clients sending one complete body.
-    req.device.files = incomingFiles.slice(0, 20000);
-    req.device.folders = incomingFolders.slice(0, 50000);
-    req.device.filesUpdatedAt = Date.now();
+    publishInventory(req.device, incomingFiles.slice(0, 20000), incomingFolders.slice(0, 50000));
     command.status = 'complete';
     command.completedAt = Date.now();
     delete command.error;
     delete command.retryAt;
     markDirty();
-    console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${req.device.files.length} folders=${req.device.folders.length}`);
+    console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${incomingFiles.length} folders=${incomingFolders.length}`);
     res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: 'server_error' });
