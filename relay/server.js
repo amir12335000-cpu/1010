@@ -594,13 +594,49 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
     if (!command || command.deviceId !== req.device.deviceId || command.type !== 'list' || command.status === 'cancelled') {
       return res.status(404).json({ error: 'not_found' });
     }
-    req.device.files = (Array.isArray(req.body.files) ? req.body.files : []).map(normalizePhoneFile).filter(Boolean).slice(0, 20000);
-    req.device.folders = (Array.isArray(req.body.folders) ? req.body.folders : []).map(item => {
+    const hasChunk = Number.isInteger(Number(req.body?.chunkIndex)) && req.body?.chunkIndex !== undefined;
+    const incomingFiles = (Array.isArray(req.body.files) ? req.body.files : []).map(normalizePhoneFile).filter(Boolean);
+    const incomingFolders = (Array.isArray(req.body.folders) ? req.body.folders : []).map(item => {
       if (!item || typeof item !== 'object') return null;
       const folderPath = cleanPhonePath(item.path);
       if (!folderPath) return null;
       return { path: folderPath, name: String(item.name || path.basename(folderPath)).trim() || path.basename(folderPath) };
-    }).filter(Boolean).slice(0, 50000);
+    }).filter(Boolean);
+
+    if (hasChunk) {
+      const chunkIndex = Number(req.body.chunkIndex);
+      if (chunkIndex < 0 || chunkIndex > 1000) return res.status(400).json({ error: 'invalid_chunk_index' });
+      if (chunkIndex === 0) {
+        req.device.files = [];
+        req.device.folders = [];
+        command.receivedChunks = 0;
+      }
+      if (chunkIndex !== Number(command.receivedChunks || 0)) {
+        return res.status(409).json({ error: 'unexpected_chunk', expected: Number(command.receivedChunks || 0) });
+      }
+      req.device.files.push(...incomingFiles);
+      req.device.folders.push(...incomingFolders);
+      req.device.files = req.device.files.slice(0, 20000);
+      req.device.folders = req.device.folders.slice(0, 50000);
+      command.receivedChunks = chunkIndex + 1;
+      if (req.body.isLastChunk === true) {
+        req.device.filesUpdatedAt = Date.now();
+        command.status = 'complete';
+        command.completedAt = Date.now();
+        delete command.receivedChunks;
+        delete command.error;
+        delete command.retryAt;
+        markDirty();
+        console.log(`[scan] completed device=${req.device.deviceId} command=${command.id} files=${req.device.files.length} folders=${req.device.folders.length} chunks=${chunkIndex + 1}`);
+        return res.json({ ok: true, complete: true });
+      }
+      markDirty();
+      return res.json({ ok: true, complete: false, receivedChunks: command.receivedChunks });
+    }
+
+    // Backward compatibility for existing Android clients sending one complete body.
+    req.device.files = incomingFiles.slice(0, 20000);
+    req.device.folders = incomingFolders.slice(0, 50000);
     req.device.filesUpdatedAt = Date.now();
     command.status = 'complete';
     command.completedAt = Date.now();
