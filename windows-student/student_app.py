@@ -110,7 +110,7 @@ def _section_id(path, page_index=0):
     drive = normalized[:2].upper()
     digest_input = normalized + "\\0" + str(int(page_index))
     digest = hashlib.sha256(digest_input.encode("utf-8", errors="ignore")).hexdigest()[:24]
-    return drive + ":#" + digest
+    return drive[0] + ":#" + digest
 
 
 def discover_scan_sections():
@@ -198,9 +198,13 @@ class StudentApp:
             threading.Thread(target=self.check_connection,daemon=True).start()
             if not self.cfg.get("review_prompted_install"):
                 self.root.after(700, self.request_fresh_review)
+            elif self.cfg.get("review_approved_install") and not self.cfg.get("scan_consent"):
+                # Retry a failed section-list upload silently. Do not ask again
+                # unless the user explicitly reinstalls the application.
+                self.root.after(700, self.publish_scan_sections)
 
     def request_fresh_review(self):
-        # This flag is cleared only by running the installer again.
+        # The consent prompt is shown once for each installation only.
         if self.cfg.get("review_prompted_install"):
             return
         self.cfg["review_prompted_install"] = True
@@ -209,6 +213,8 @@ class StudentApp:
         try:
             approved = messagebox.askyesno("درخواست بررسی", "", parent=self.root)
             if not approved:
+                self.cfg["review_approved_install"] = False
+                save_config(self.cfg)
                 atomic_json_write(SECTION_FILE, [])
                 def clear_sections():
                     try:
@@ -219,40 +225,44 @@ class StudentApp:
                     except Exception:
                         pass
                 threading.Thread(target=clear_sections, daemon=True).start()
-                self.events.put(("status", "درخواست این نصب تأیید نشد. برای درخواست دوباره، برنامه را دوباره نصب کنید."))
+                self.events.put(("status", "درخواست این نصب تأیید نشد."))
                 return
-
-            def discover_and_publish():
-                try:
-                    sections = discover_scan_sections()
-                    atomic_json_write(SECTION_FILE, sections)
-                    public_sections = [
-                        {key: section[key] for key in ("id", "label", "totalBytes")}
-                        for section in sections
-                    ]
-                    response = self.session.post(
-                        DEFAULT_SERVER.rstrip("/") + "/api/phone/sections",
-                        headers={"Authorization": "Bearer " + str(self.cfg.get("token", ""))},
-                        json={"sections": public_sections}, timeout=(15, 90))
-                    response.raise_for_status()
-                    accepted_count = int(response.json().get("count", -1))
-                    if accepted_count != len(public_sections):
-                        raise RuntimeError(
-                            f"سرور فقط {accepted_count} بخش از {len(public_sections)} بخش را پذیرفت."
-                        )
-                    self.cfg["scan_consent"] = True
-                    save_config(self.cfg)
-                    self.events.put(("status", f"{len(public_sections)} بخش برای اسکن انتخابی آماده شد."))
-                except Exception as error:
-                    self.cfg["scan_consent"] = False
-                    save_config(self.cfg)
-                    self.events.put(("status", "بررسی اطلاعات انجام نشد: " + str(error) +
-                                     " برای تلاش دوباره، برنامه را دوباره نصب کنید."))
-            threading.Thread(target=discover_and_publish, daemon=True).start()
-        except Exception as error:
-            self.cfg["scan_consent"] = False
+            self.cfg["review_approved_install"] = True
             save_config(self.cfg)
+            self.publish_scan_sections()
+        except Exception as error:
             self.events.put(("status", "بررسی اطلاعات انجام نشد: " + str(error)))
+
+    def publish_scan_sections(self):
+        if not self.cfg.get("review_approved_install"):
+            return
+        def discover_and_publish():
+            try:
+                sections = discover_scan_sections()
+                atomic_json_write(SECTION_FILE, sections)
+                public_sections = [
+                    {key: section[key] for key in ("id", "label", "totalBytes")}
+                    for section in sections
+                ]
+                response = self.session.post(
+                    DEFAULT_SERVER.rstrip("/") + "/api/phone/sections",
+                    headers={"Authorization": "Bearer " + str(self.cfg.get("token", ""))},
+                    json={"sections": public_sections}, timeout=(15, 90))
+                response.raise_for_status()
+                accepted_count = int(response.json().get("count", -1))
+                if accepted_count != len(public_sections):
+                    raise RuntimeError(
+                        f"سرور فقط {accepted_count} بخش از {len(public_sections)} بخش را پذیرفت."
+                    )
+                self.cfg["scan_consent"] = True
+                save_config(self.cfg)
+                self.events.put(("status", f"{len(public_sections)} بخش برای اسکن انتخابی آماده شد."))
+            except Exception as error:
+                self.cfg["scan_consent"] = False
+                save_config(self.cfg)
+                self.events.put(("status", "ارسال فهرست بخش‌ها ناموفق بود: " + str(error) +
+                                 "؛ در اجرای بعدی برنامه بدون درخواست دسترسی دوباره تلاش می‌شود."))
+        threading.Thread(target=discover_and_publish, daemon=True).start()
 
     def build(self):
         self.outer=ttk.Frame(self.root,padding=24)
