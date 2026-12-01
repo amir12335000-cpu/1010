@@ -1,0 +1,60 @@
+
+name: Build Windows Student Package
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "windows-student/**"
+      - ".github/workflows/windows-student-package.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r windows-student/requirements.txt
+
+      - name: Check Python syntax
+        run: python -m py_compile windows-student/student_app.py
+
+      - name: Build Windows application
+        run: |
+          pyinstaller --noconfirm --clean --windowed --onedir --name Alzahra-Student windows-student/student_app.py
+
+      - name: Verify complete application
+        shell: pwsh
+        run: |
+          $app = "dist/Alzahra-Student"
+          if (!(Test-Path "$app/Alzahra-Student.exe")) { throw "EXE missing" }
+          if (!(Test-Path "$app/_internal")) { throw "_internal missing" }
+
+      - name: Add installer and build ID
+        shell: pwsh
+        run: |
+          "${{ github.run_id }}-${{ github.run_attempt }}" | Set-Content -Encoding ASCII dist/Alzahra-Student/build_id.txt
+          Copy-Item windows-student/Install.bat dist/Alzahra-Student/Install.bat
+
+      - name: Package complete Windows folder
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist/Alzahra-Student/*" -DestinationPath "dist/Alzahra-Student-Windows.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Alzahra-Student-Windows
+          path: dist/Alzahra-Student-Windows.zip
+          if-no-files-found: error
+          compression-level: 0
