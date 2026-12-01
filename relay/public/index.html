@@ -450,7 +450,11 @@ function renderFiles(id, el, j) {
       selected.clear();
       alert(`${result.count} فایل برای انتقال به گوشی ارسال شد. پس از تکمیل، در بخش انتقال‌ها دانلودشان کن.`);
       await loadTransfers(); updateBatchBar();
-    } catch (e) { alert('خطا در انتقال گروهی: ' + e.message); batchBtn.disabled = false; batchBtn.textContent = 'انتقال فایل‌های انتخاب‌شده'; }
+    } catch (e) {
+      console.warn('[bulk-transfer] request failed:', e && e.message ? e.message : 'request_failed');
+      batchBtn.disabled = false;
+      batchBtn.textContent = 'انتقال فایل‌های انتخاب‌شده';
+    }
   };
   batchBar.append(selectAll, batchBtn, selectedCount); wrap.append(batchBar); updateBatchBar();
 
@@ -507,7 +511,10 @@ function renderFiles(id, el, j) {
         await api('/api/admin/devices/' + encodeURIComponent(id) + '/transfers', { method: 'POST', body: JSON.stringify({ path: f.path }) });
         alert('درخواست دریافت فایل به گوشی ارسال شد. پس از تکمیل، در بخش انتقال‌ها قابل دانلود است.');
         await loadTransfers();
-      } catch (e) { alert('خطا: ' + e.message); }
+      } catch (e) {
+        // خطاهای موقت/عدم دسترسی در گزارش مرورگر باقی می‌مانند؛ پیام مزاحم نمایش نده.
+        console.warn('[phone-file-transfer] request failed:', e && e.message ? e.message : 'request_failed');
+      }
     };
     actions.append(btn);
     if (/\.(jpe?g|png|gif|webp|bmp)$/i.test(name)) {

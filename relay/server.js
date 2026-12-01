@@ -89,6 +89,13 @@ function loadState() {
 }
 loadState();
 
+// Resolve legacy device records by either their Map key or stored deviceId.
+// This keeps older persisted records addressable without changing their IDs.
+function getDeviceById(id) {
+  const key = String(id || '');
+  return devices.get(key) || [...devices.values()].find(d => String(d.deviceId || '') === key) || null;
+}
+
 // پاک‌سازی دوره‌ای حافظه (هر ۱۰ دقیقه)
 setInterval(() => {
   const now = Date.now();
@@ -244,7 +251,7 @@ app.get('/api/admin/devices', admin, (_req, res) => {
 
 app.post('/api/admin/devices/:id/approve', admin, (req, res) => {
   try {
-    const device = devices.get(req.params.id);
+    const device = getDeviceById(req.params.id);
     if (!device || device.revoked) return res.status(404).json({ error: 'not_found' });
     device.approved = true;
     device.approvedAt = Date.now();
@@ -257,7 +264,7 @@ app.post('/api/admin/devices/:id/approve', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/revoke', admin, (req, res) => {
   try {
-    const device = devices.get(req.params.id);
+    const device = getDeviceById(req.params.id);
     if (!device) return res.status(404).json({ error: 'not_found' });
     device.revoked = true;
     device.tokenHash = '';
@@ -270,11 +277,11 @@ app.post('/api/admin/devices/:id/revoke', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
   try {
-    const device = devices.get(req.params.id);
+    const device = getDeviceById(req.params.id);
     if (!device || !device.approved || device.revoked) {
       return res.status(404).json({ error: 'device_not_available' });
     }
-    const command = createCommand(req.params.id, 'list');
+    const command = createCommand(device.deviceId, 'list');
     res.json({ commandId: command.id });
   } catch (e) {
     console.error('scan error:', e.message);
@@ -284,7 +291,7 @@ app.post('/api/admin/devices/:id/scan', admin, (req, res) => {
 
 app.get('/api/admin/devices/:id/files', admin, (req, res) => {
   try {
-    const device = devices.get(req.params.id);
+    const device = getDeviceById(req.params.id);
     if (!device) return res.status(404).json({ error: 'not_found' });
     const files = (Array.isArray(device.files) ? device.files : []).map(normalizePhoneFile).filter(Boolean);
     res.json({ files, folders: Array.isArray(device.folders) ? device.folders : [], updatedAt: device.filesUpdatedAt || null });
@@ -295,7 +302,7 @@ app.get('/api/admin/devices/:id/files', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
   try {
-    const device = devices.get(req.params.id);
+    const device = getDeviceById(req.params.id);
     if (!device || !device.approved || device.revoked) {
       return res.status(404).json({ error: 'device_not_available' });
     }
@@ -303,10 +310,10 @@ app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
     const knownFile = (device.files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
     if (!knownFile) return res.status(400).json({ error: 'file_not_in_latest_device_listing' });
 
-    const command = createCommand(req.params.id, 'transfer', { path: knownFile.path });
+    const command = createCommand(device.deviceId, 'transfer', { path: knownFile.path });
     transfers.set(command.id, {
       id: command.id,
-      deviceId: req.params.id,
+      deviceId: device.deviceId,
       name: path.basename(knownFile.path),
       path: knownFile.path,
       status: 'queued',
@@ -322,7 +329,7 @@ app.post('/api/admin/devices/:id/transfers', admin, (req, res) => {
 
 app.post('/api/admin/devices/:id/transfers/batch', admin, (req, res) => {
   try {
-    const device = devices.get(req.params.id);
+    const device = getDeviceById(req.params.id);
     if (!device) return res.status(404).json({ error: 'device_not_found' });
     const paths = Array.isArray(req.body.paths) ? [...new Set(req.body.paths.map(cleanPhonePath))] : [];
     if (!paths.length || paths.length > 100) return res.status(400).json({ error: 'invalid_batch_size' });
@@ -330,7 +337,7 @@ app.post('/api/admin/devices/:id/transfers/batch', admin, (req, res) => {
     for (const requestedPath of paths) {
       const knownFile = (device.files || []).map(normalizePhoneFile).find(file => file && file.path === requestedPath);
       if (!knownFile) continue;
-      const command = createCommand(req.params.id, 'transfer', { path: knownFile.path });
+      const command = createCommand(device.deviceId, 'transfer', { path: knownFile.path });
       transfers.set(command.id, {
         id: command.id, deviceId: req.params.id, path: knownFile.path,
         name: knownFile.name || path.basename(knownFile.path),

@@ -481,7 +481,8 @@ class StudentApp:
                     self.selected_file = None
                     self.status.set("ارسال سند با موفقیت در سرور ثبت شد.")
                 elif queued.get("last_error"):
-                    self.status.set("ارسال موقتاً ناموفق بود؛ برنامه در پس‌زمینه دوباره تلاش می‌کند. " + str(queued.get("last_error"))[:180])
+                    # جزئیات خطا فقط در worker.log نگهداری می‌شود؛ در رابط کاربری چیزی نشان نده.
+                    self.status.set("")
             except Exception as queue_error:
                 self.status.set("بررسی صف انتقال ممکن نشد: " + str(queue_error))
         self.root.after(200,self.process_events)
