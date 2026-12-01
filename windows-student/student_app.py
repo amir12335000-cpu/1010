@@ -16,7 +16,7 @@ WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
 SCAN_BATCH_SIZE = 100  # Very small batches protect the server from large scan payloads.
 SCAN_CACHE_SECONDS = 30
-APP_BUILD_ID = "2026-12-01-chunked-scan-r6"
+APP_BUILD_ID = "2026-12-01-chunked-scan-r7"
 
 def load_config():
     try:
