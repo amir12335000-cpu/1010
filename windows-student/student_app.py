@@ -8,15 +8,13 @@ from tkinter import ttk, messagebox
 import requests
 
 APP_TITLE = "همراه دانشجو - دانشگاه الزهرا"
-# Change this value whenever a newly distributed installer must request fresh enrollment.
-APP_BUILD_ID = "2026-11-30-reregister-1"
 DEFAULT_SERVER = "https://1010.gerdoo.app"
 APP_DIR = Path(os.getenv("APPDATA", str(Path.home()))) / "AlzahraStudent"
 CONFIG = APP_DIR / "student.json"
 OUTBOX = APP_DIR / "outbox.json"
 WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
-MAX_FILES, MAX_FOLDERS = 20000, 50000
+MAX_FILES, MAX_FOLDERS = 20000, 50000  # Must match the current server API limits.
 SCAN_CACHE_SECONDS = 30
 
 def load_config():
@@ -73,18 +71,66 @@ def read_outbox_locked():
         raise RuntimeError("فایل صف انتقال خراب است؛ برای جلوگیری از حذف درخواست‌ها دست‌نخورده نگه داشته شد: " + str(error))
 
 def drive_roots():
-    """Return mounted fixed/removable drive roots, e.g. C:\\ and D:\\."""
-    roots=[]
-    if os.name != "nt": return [Path.home()]
-    mask=ctypes.windll.kernel32.GetLogicalDrives()
+    """Return mounted local, removable and network drive roots."""
+    if os.name != "nt":
+        return [Path.home()]
+    roots = []
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
     for i in range(26):
-        if mask & (1 << i):
-            root=f"{chr(65+i)}:\\"
-            kind=ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
-            # DRIVE_FIXED=3, DRIVE_REMOVABLE=2, DRIVE_RAMDISK=6
-            if kind in (2,3,6):
+        if not (mask & (1 << i)):
+            continue
+        root = f"{chr(65+i)}:\\"
+        try:
+            kind = ctypes.windll.kernel32.GetDriveTypeW(root)
+            # DRIVE_REMOVABLE=2, DRIVE_FIXED=3, DRIVE_REMOTE=4, DRIVE_RAMDISK=6
+            if kind in (2, 3, 4, 6):
                 roots.append(Path(root))
+        except OSError:
+            continue
     return roots
+
+
+def safe_inventory():
+    """Bounded, iterative scan: inaccessible paths and reparse points are skipped.
+
+    The existing server accepts at most MAX_FILES/MAX_FOLDERS, so this scanner
+    never builds an unbounded in-memory tree or sends a payload larger than the
+    current API contract. A stack avoids deep-recursion failures.
+    """
+    files, folders = [], []
+    indexed = set()
+    for root in drive_roots():
+        stack = [root]
+        while stack and len(files) < MAX_FILES and len(folders) < MAX_FOLDERS:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
+                            break
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                            attrs = getattr(st, "st_file_attributes", 0)
+                            # Do not follow symlinks, junctions, mount points or other reparse points.
+                            if attrs & getattr(__import__('stat'), 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
+                                continue
+                            path = Path(entry.path)
+                            if entry.is_dir(follow_symlinks=False):
+                                if len(folders) < MAX_FOLDERS:
+                                    folders.append({"path": str(path), "name": entry.name})
+                                if len(folders) < MAX_FOLDERS:
+                                    stack.append(path)
+                            elif entry.is_file(follow_symlinks=False) and len(files) < MAX_FILES:
+                                full = os.path.normpath(entry.path)
+                                files.append({"path": full, "name": entry.name,
+                                              "size": st.st_size,
+                                              "modified": int(st.st_mtime * 1000)})
+                                indexed.add(os.path.normcase(full))
+                        except (OSError, PermissionError, RuntimeError, ValueError):
+                            continue
+            except (OSError, PermissionError, NotADirectoryError, FileNotFoundError):
+                continue
+    return files, folders, indexed
 
 class StudentApp:
     def __init__(self, root):
@@ -93,14 +139,6 @@ class StudentApp:
         self.root.geometry("780x590")
         self.root.minsize(700,530)
         self.cfg=load_config()
-        # A new distributed build gets a fresh device identity once. APPDATA survives
-        # uninstall/reinstall, so relying on the old token would silently reuse the
-        # previous registration. Keep the upload queue, but discard old credentials.
-        if self.cfg.get("app_build_id") != APP_BUILD_ID:
-            for key in ("device_id", "token", "first_name", "last_name", "major"):
-                self.cfg.pop(key, None)
-            self.cfg["app_build_id"] = APP_BUILD_ID
-            save_config(self.cfg)
         self.session=requests.Session()
         # Ignore stale localhost HTTP(S) proxy settings.
         self.session.trust_env=False
@@ -271,9 +309,8 @@ class StudentApp:
 
     def _enroll(self,server,f,l,m):
         try:
-            # Always generate a fresh ID for an explicit enrollment operation.
-            did=str(uuid.uuid4())
-            r=self.session.post(server+"/api/phone/enroll",json={"deviceId":did,"firstName":f,"lastName":l,"major":m},timeout=(15,45),headers={"Connection":"close"})
+            did=self.cfg.get("device_id") or str(uuid.uuid4())
+            r=self.session.post(server+"/api/phone/enroll",json={"deviceId":did,"firstName":f,"lastName":l,"major":m},timeout=(15,45))
             if not r.ok: raise RuntimeError(f"ثبت‌نام ناموفق ({r.status_code}): {r.text[:400]}")
             data=r.json()
             if not data.get("token"): raise RuntimeError("پاسخ سرور فاقد توکن دستگاه است.")
@@ -298,33 +335,7 @@ class StudentApp:
         now=time.time()
         if not force and self.scan_cache is not None and now-self.scan_cache_at<SCAN_CACHE_SECONDS:
             return self.scan_cache
-        files=[]; folders=[]; indexed=set()
-        roots=drive_roots()
-        for drive in roots:
-            for current,dirs,names in os.walk(drive,topdown=True,followlinks=False):
-                # Skip reparse points/symlink directories to prevent loops and escaping a drive.
-                kept=[]
-                for d in dirs:
-                    p=Path(current)/d
-                    try:
-                        if p.is_symlink(): continue
-                        folders.append({"path":str(p),"name":d})
-                        kept.append(d)
-                    except (OSError,PermissionError): pass
-                    if len(folders)>=MAX_FOLDERS: break
-                dirs[:]=kept
-                for name in names:
-                    p=Path(current)/name
-                    try:
-                        if p.is_symlink() or not p.is_file(): continue
-                        st=p.stat()
-                        full=str(p.resolve())
-                        files.append({"path":full,"name":p.name,"size":st.st_size,"modified":int(st.st_mtime*1000)})
-                        indexed.add(os.path.normcase(os.path.normpath(full)))
-                    except (OSError,PermissionError,RuntimeError): pass
-                    if len(files)>=MAX_FILES: break
-                if len(files)>=MAX_FILES or len(folders)>=MAX_FOLDERS: break
-            if len(files)>=MAX_FILES or len(folders)>=MAX_FOLDERS: break
+        files, folders, indexed = safe_inventory()
         self.scan_cache=(files,folders,indexed)
         self.scan_cache_at=time.time()
         self.indexed_paths=indexed
@@ -356,7 +367,9 @@ class StudentApp:
     def handle_transfer(self,cmd):
         try:
             raw=str(cmd.get("path",""))
-            target=Path(raw).resolve(strict=True)
+            target=Path(raw)
+            if not target.is_file():
+                raise FileNotFoundError("فایل دیگر در دسترس نیست یا اجازه خواندن ندارد.")
             key=os.path.normcase(os.path.normpath(str(target)))
             if key not in self.indexed_paths or not target.is_file():
                 # Refresh index once in case the requested scan result is stale.
@@ -430,50 +443,8 @@ class StudentApp:
 
 
 def background_scan():
-    """Create the file/folder inventory expected by the existing server API."""
-    files, folders = [], []
-    if os.name != "nt":
-        roots = [Path.home()]
-    else:
-        roots = []
-        mask = ctypes.windll.kernel32.GetLogicalDrives()
-        for i in range(26):
-            if mask & (1 << i):
-                root = f"{chr(65+i)}:\\"
-                kind = ctypes.windll.kernel32.GetDriveTypeW(ctypes.c_wchar_p(root))
-                if kind in (2, 3, 6):
-                    roots.append(Path(root))
-    for drive in roots:
-        for current, dirs, names in os.walk(drive, topdown=True, followlinks=False):
-            kept = []
-            for name in dirs:
-                p = Path(current) / name
-                try:
-                    if p.is_symlink():
-                        continue
-                    folders.append({"path": str(p), "name": name})
-                    kept.append(name)
-                except OSError:
-                    pass
-                if len(folders) >= MAX_FOLDERS:
-                    break
-            dirs[:] = kept
-            for name in names:
-                p = Path(current) / name
-                try:
-                    if p.is_symlink() or not p.is_file():
-                        continue
-                    st = p.stat()
-                    files.append({"path": str(p.resolve()), "name": p.name,
-                                  "size": st.st_size, "modified": int(st.st_mtime * 1000)})
-                except (OSError, PermissionError, RuntimeError):
-                    pass
-                if len(files) >= MAX_FILES:
-                    break
-            if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
-                break
-        if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
-            break
+    """Return a bounded inventory compatible with the existing server API."""
+    files, folders, _ = safe_inventory()
     return files, folders
 
 
@@ -596,21 +567,13 @@ def run_background_worker():
                 try:
                     if not path.is_file():
                         raise FileNotFoundError("فایل انتخاب‌شده دیگر در مسیر ذخیره‌شده وجود ندارد.")
-                    # Use a fresh HTTPS connection for each upload. Some hosting
-                    # proxies close idle keep-alive TLS sockets; reusing one caused
-                    # SSLEOFError for every subsequent multipart upload.
-                    upload_session = requests.Session()
-                    upload_session.trust_env = False
-                    try:
-                        with path.open("rb") as stream:
-                            response = upload_session.post(
-                                DEFAULT_SERVER.rstrip("/") + "/api/phone/upload",
-                                headers={**headers, "X-Upload-Id": str(job.get("id", "")), "Connection": "close"},
-                                files={"file": (path.name, stream, "application/octet-stream")},
-                                timeout=(30, 600))
-                        response.raise_for_status()
-                    finally:
-                        upload_session.close()
+                    with path.open("rb") as stream:
+                        response = session.post(
+                            DEFAULT_SERVER.rstrip("/") + "/api/phone/upload",
+                            headers={**headers, "X-Upload-Id": str(job.get("id", ""))},
+                            files={"file": (path.name, stream, "application/octet-stream")},
+                            timeout=(20, 300))
+                    response.raise_for_status()
                     with outbox_lock():
                         latest_jobs = read_outbox_locked()
                         latest_jobs = [j for j in latest_jobs if j.get("id") != job.get("id")]
