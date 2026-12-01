@@ -72,10 +72,6 @@
     <div id="devices"></div>
 
     <h3 style="margin-top:24px">انتقال‌ها و آپلودها</h3>
-    <div class="files-toolbar">
-      <span class="muted">حذف فقط نسخه ذخیره‌شده روی سرور و سابقه انتقال را پاک می‌کند؛ فایل اصلی گوشی دانشجو حذف نمی‌شود.</span>
-      <button class="danger" id="clearCompletedTransfers" onclick="clearCompletedTransfers()">پاک کردن همه فایل‌های تکمیل‌شده</button>
-    </div>
     <div id="transfers"></div>
   </section>
 
@@ -239,7 +235,7 @@ async function loadDevices() {
             scanNoticeByDevice.delete(d.deviceId);
             scanCommandIds.set(d.deviceId, scan.commandId);
             await waitForFileList(d.deviceId, el, before, scan.commandId);
-          } catch (e) { alert('خطا در اسکن فایل‌ها: ' + e.message); }
+          } catch (e) { console.warn('Scan request failed:', e); }
           finally { s.disabled = false; s.textContent = 'نمایش فایل‌های گوشی'; }
         };
         actions.append(s);
@@ -704,21 +700,6 @@ async function loadTransfers() {
         actions.append(b);
       }
 
-      if (['complete', 'failed', 'cancelled'].includes(t.status)) {
-        const del = document.createElement('button');
-        del.className = 'danger';
-        del.textContent = 'حذف فایل و سابقه';
-        del.onclick = async () => {
-          if (!confirm('نسخه ذخیره‌شده این فایل از سرور و سابقه انتقال حذف شود؟ فایل اصلی گوشی دانشجو دست‌نخورده می‌ماند.')) return;
-          del.disabled = true;
-          try {
-            await api('/api/admin/transfers/' + encodeURIComponent(t.id), { method: 'DELETE' });
-            await loadTransfers();
-          } catch (e) { alert('حذف انجام نشد: ' + e.message); del.disabled = false; }
-        };
-        actions.append(del);
-      }
-
       p.append(actions);
       box.append(p);
     }
@@ -734,20 +715,6 @@ async function loadTransfers() {
   } finally {
     transfersLoading = false;
   }
-}
-
-async function clearCompletedTransfers() {
-  if (!confirm('تمام فایل‌های تکمیل‌شده، ناموفق و لغوشده از سرور و فهرست انتقال‌ها حذف شوند؟ فایل‌های اصلی روی گوشی دانشجو حذف نمی‌شوند و انتقال‌های در حال انجام دست‌نخورده می‌مانند.')) return;
-  const button = document.getElementById('clearCompletedTransfers');
-  button.disabled = true;
-  try {
-    const result = await api('/api/admin/transfers/clear-completed', { method: 'POST', body: '{}' });
-    transferDisplayLimit = 100;
-    await loadTransfers();
-    alert(`${Number(result.deleted || 0).toLocaleString('fa-IR')} سابقه و فایل تکمیل‌شده حذف شد.`);
-  } catch (e) {
-    alert('پاک‌سازی انجام نشد: ' + e.message);
-  } finally { button.disabled = false; }
 }
 
 async function refreshAll() {

