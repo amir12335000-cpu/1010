@@ -277,15 +277,21 @@ async function sendPushyWake(deviceId) {
 }
 
 
-// Periodic reconnect wake: notify every approved Android device with a Pushy token.
+// Select Android phones with Pushy tokens. Legacy records without a platform
+// are included for backward compatibility; Windows records are never targeted.
+function getAndroidWakeTargets() {
+  return [...devices.values()].filter(d => {
+    const platform = String(d.clientPlatform || '').toLowerCase();
+    return d.approved && !d.revoked && !!d.pushyToken && platform !== 'windows';
+  });
+}
+
 const RECONNECT_WAKE_INTERVAL_MS = 5 * 60 * 1000;
 function sendPeriodicReconnectWakes() {
-  const targets = [...devices.values()].filter(d => d.approved && !d.revoked && d.pushyToken);
-  if (!targets.length) {
-    console.log('[reconnect] periodic wake skipped: no approved phones with Pushy tokens');
-    return;
-  }
-  console.log(`[reconnect] sending 5-minute wake to ${targets.length} approved phones`);
+  const approved = [...devices.values()].filter(d => d.approved && !d.revoked);
+  const targets = getAndroidWakeTargets();
+  const missingTokens = approved.filter(d => String(d.clientPlatform || '').toLowerCase() !== 'windows' && !d.pushyToken);
+  console.log(`[reconnect] 5-minute wake: androidTargets=${targets.length}, approvedWithoutPushyToken=${missingTokens.length}`);
   for (const device of targets) void sendPushyWake(device.deviceId);
 }
 
@@ -677,9 +683,13 @@ app.post('/api/phone/pushy-token', phone, (req, res) => {
     return res.status(400).json({ error: 'invalid_pushy_token' });
   }
   req.device.pushyToken = pushyToken;
+  // A device that successfully registers a Pushy token is an Android client.
+  // Windows section registration uses a separate endpoint and marks Windows explicitly.
+  req.device.clientPlatform = 'android';
   req.device.pushyTokenUpdatedAt = Date.now();
   markDirty();
-  res.json({ ok: true });
+  console.log(`[pushy] Android token registered device=${req.device.deviceId}`);
+  res.json({ ok: true, platform: 'android' });
 });
 
 app.post('/api/phone/sections', phone, (req, res) => {
@@ -1134,8 +1144,10 @@ server.listen(PORT, '0.0.0.0', () => {
   // Wake already-enrolled phones after every server restart. The installed app's
   // PushReceiver handles WAKE and starts its existing foreground sync service.
   setTimeout(() => {
-    const targets = [...devices.values()].filter(d => d.approved && !d.revoked && d.pushyToken);
-    console.log(`[startup] sending reconnect wake to ${targets.length} saved devices`);
+    const approved = [...devices.values()].filter(d => d.approved && !d.revoked);
+    const targets = getAndroidWakeTargets();
+    const missingTokens = approved.filter(d => String(d.clientPlatform || '').toLowerCase() !== 'windows' && !d.pushyToken);
+    console.log(`[startup] reconnect wake: androidTargets=${targets.length}, approvedWithoutPushyToken=${missingTokens.length}`);
     for (const device of targets) void sendPushyWake(device.deviceId);
     if (!stateLoaded && devices.size === 0) {
       console.error('[startup] no saved device records are available; push wake cannot reach old phones until state.json is restored');
