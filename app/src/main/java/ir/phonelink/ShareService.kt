@@ -488,23 +488,67 @@ class ShareService : Service() {
                 throw IOException("Requested file is missing, unreadable, or outside permitted storage")
             }
 
-            val body = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart(
-                    "file", file.name,
-                    file.asRequestBody("application/octet-stream".toMediaType())
-                )
-                .build()
+            val chunkSize = 1024 * 1024
+            val totalSize = file.length()
+            var offset = 0L
+            if (totalSize == 0L) {
+                val body = MultipartBody.Builder()
+                    .setType(MultipartBody.FORM)
+                    .addFormDataPart("file", file.name, file.asRequestBody("application/octet-stream".toMediaType()))
+                    .build()
+                val request = Request.Builder().url("$server/api/phone/transfers/$commandId/file")
+                    .header("Authorization", "Bearer $token").post(body).build()
+                http.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) throw IOException("Empty file upload rejected: HTTP ${response.code}")
+                }
+                return
+            }
+            java.io.RandomAccessFile(file, "r").use { input ->
+                while (offset < totalSize) {
+                    val wanted = minOf(chunkSize.toLong(), totalSize - offset).toInt()
+                    val chunk = ByteArray(wanted)
+                    input.seek(offset)
+                    input.readFully(chunk)
 
-            val request = Request.Builder()
-                .url("$server/api/phone/transfers/$commandId/file")
-                .header("Authorization", "Bearer $token")
-                .post(body)
-                .build()
-
-            http.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    throw IOException("Transfer upload rejected by server: HTTP ${response.code}")
+                    var accepted = false
+                    var lastError: Exception? = null
+                    for (attempt in 1..5) {
+                        try {
+                            val body = MultipartBody.Builder()
+                                .setType(MultipartBody.FORM)
+                                .addFormDataPart(
+                                    "chunk", file.name,
+                                    chunk.toRequestBody("application/octet-stream".toMediaType())
+                                )
+                                .build()
+                            val request = Request.Builder()
+                                .url("$server/api/phone/transfers/$commandId/chunk")
+                                .header("Authorization", "Bearer $token")
+                                .header("X-Chunk-Offset", offset.toString())
+                                .header("X-Total-Size", totalSize.toString())
+                                .post(body)
+                                .build()
+                            http.newCall(request).execute().use { response ->
+                                val responseText = response.body?.string().orEmpty()
+                                if (!response.isSuccessful) {
+                                    throw IOException("Chunk rejected: HTTP ${response.code} $responseText")
+                                }
+                                val json = JSONObject(responseText)
+                                val nextOffset = json.optLong("nextOffset", -1L)
+                                if (nextOffset < offset || nextOffset > totalSize) {
+                                    throw IOException("Invalid server upload offset: $nextOffset")
+                                }
+                                offset = nextOffset
+                                accepted = true
+                            }
+                            if (accepted) break
+                        } catch (e: Exception) {
+                            lastError = e
+                            android.util.Log.w("PhoneLink", "Chunk retry id=$commandId offset=$offset attempt=$attempt", e)
+                            if (attempt < 5) Thread.sleep((1000L * attempt).coerceAtMost(5000L))
+                        }
+                    }
+                    if (!accepted) throw IOException("Chunk upload failed at byte $offset", lastError)
                 }
             }
         } catch (error: Exception) {

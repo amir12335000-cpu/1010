@@ -193,7 +193,7 @@ setInterval(() => {
     if (!command.deliveredAt || now - command.deliveredAt < 5 * 60 * 1000) continue;
 
     const attempts = Number(command.attempts || 1);
-    if (attempts >= 3) {
+    if (attempts >= (command.type === 'transfer' ? 10 : 3)) {
       command.status = 'failed';
       command.failedAt = now;
       command.error = command.error || 'phone_did_not_complete_command_after_3_attempts';
@@ -274,6 +274,19 @@ async function sendPushyWake(deviceId) {
   } catch (e) {
     console.error(`[pushy] wake error device=${deviceId}:`, e.message);
   }
+}
+
+
+// Periodic reconnect wake: notify every approved Android device with a Pushy token.
+const RECONNECT_WAKE_INTERVAL_MS = 5 * 60 * 1000;
+function sendPeriodicReconnectWakes() {
+  const targets = [...devices.values()].filter(d => d.approved && !d.revoked && d.pushyToken);
+  if (!targets.length) {
+    console.log('[reconnect] periodic wake skipped: no approved phones with Pushy tokens');
+    return;
+  }
+  console.log(`[reconnect] sending 5-minute wake to ${targets.length} approved phones`);
+  for (const device of targets) void sendPushyWake(device.deviceId);
 }
 
 function createCommand(deviceId, type, extra = {}) {
@@ -867,6 +880,102 @@ app.post('/api/phone/transfers/:id/failure', phone, (req, res) => {
   }
 });
 
+// Resumable upload: each chunk is committed to a per-transfer temp file.
+// Repeating a chunk after a lost response is idempotent; the server reports nextOffset.
+app.post('/api/phone/transfers/:id/chunk', phone, upload.single('chunk'), (req, res) => {
+  let tempPath = req.file?.path;
+  try {
+    const command = commands.get(req.params.id);
+    const transfer = transfers.get(req.params.id);
+    if (command && transfer && command.deviceId === req.device.deviceId &&
+        command.type === 'transfer' && transfer.status === 'complete') {
+      if (tempPath && fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      return res.json({ ok: true, nextOffset: Number(transfer.totalBytes || transfer.bytesReceived || 0), complete: true, duplicate: true });
+    }
+    if (!command || !transfer || command.deviceId !== req.device.deviceId ||
+        command.type !== 'transfer' || command.status === 'cancelled' ||
+        transfer.status === 'cancelled' || !req.file) {
+      if (tempPath && fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+      return res.status(403).json({ error: 'invalid_or_cancelled_transfer' });
+    }
+
+    const offset = Number(req.headers['x-chunk-offset']);
+    const totalSize = Number(req.headers['x-total-size']);
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(totalSize) || totalSize < 0) {
+      fs.unlinkSync(tempPath);
+      return res.status(400).json({ error: 'invalid_chunk_headers' });
+    }
+
+    const partialDir = path.join(uploadsDir, '.partial');
+    fs.mkdirSync(partialDir, { recursive: true });
+    const partialPath = path.join(partialDir, `${req.params.id}.part`);
+    const currentSize = fs.existsSync(partialPath) ? fs.statSync(partialPath).size : 0;
+    if (transfer.totalBytes != null && Number(transfer.totalBytes) !== totalSize) {
+      fs.unlinkSync(tempPath);
+      return res.status(409).json({ error: 'total_size_changed', nextOffset: currentSize });
+    }
+    const chunkSize = req.file.size;
+
+    if (offset > currentSize) {
+      fs.unlinkSync(tempPath);
+      return res.status(409).json({ error: 'chunk_offset_gap', nextOffset: currentSize });
+    }
+    // If the previous response was lost, acknowledge a chunk already appended.
+    if (offset < currentSize) {
+      fs.unlinkSync(tempPath);
+      const expectedAfter = offset + chunkSize;
+      if (currentSize >= expectedAfter) return res.json({ ok: true, nextOffset: currentSize, duplicate: true, complete: currentSize === totalSize });
+      return res.status(409).json({ error: 'chunk_overlap', nextOffset: currentSize });
+    }
+
+    fs.appendFileSync(partialPath, fs.readFileSync(tempPath));
+    fs.unlinkSync(tempPath);
+    tempPath = null;
+    const nextOffset = fs.statSync(partialPath).size;
+    if (nextOffset > totalSize) {
+      return res.status(413).json({ error: 'upload_exceeds_total_size', nextOffset });
+    }
+
+    transfer.partialPath = partialPath;
+    transfer.bytesReceived = nextOffset;
+    transfer.totalBytes = totalSize;
+    transfer.status = nextOffset === totalSize ? 'finalizing' : 'processing';
+    transfer.lastChunkAt = Date.now();
+
+    if (nextOffset === totalSize) {
+      const folderName = req.device.uploadFolder || req.device.deviceId;
+      const userDir = path.join(uploadsDir, folderName);
+      const originalPath = String(command.path || transfer.path || transfer.name || 'file.bin');
+      const relativePath = originalPath
+        .replace(/^\/storage\/emulated\/\d+\//, '')
+        .replace(/^\/sdcard\//, '')
+        .replace(/^\/mnt\/sdcard\//, '');
+      const parts = relativePath.split(/[\\/]/).filter(Boolean).map(part =>
+        part.replace(/[^a-zA-Z0-9._\-\u0600-\u06FF ]/g, '_').slice(0, 80)
+      );
+      if (!parts.length) parts.push('file.bin');
+      const destination = path.join(userDir, ...parts);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.renameSync(partialPath, destination);
+      transfer.savedPath = destination;
+      transfer.relativePath = parts.join('/');
+      transfer.name = path.basename(destination);
+      transfer.status = 'complete';
+      transfer.completedAt = Date.now();
+      delete transfer.partialPath;
+      command.status = 'complete';
+      command.completedAt = Date.now();
+      console.log(`[transfer] resumable upload completed device=${req.device.deviceId} id=${transfer.id} bytes=${nextOffset}`);
+    }
+    markDirty();
+    return res.json({ ok: true, nextOffset, complete: transfer.status === 'complete' });
+  } catch (e) {
+    if (tempPath && fs.existsSync(tempPath)) { try { fs.unlinkSync(tempPath); } catch (_) {} }
+    console.error(`[transfer] resumable chunk failed id=${req.params.id}:`, e.message);
+    return res.status(500).json({ error: 'chunk_upload_failed' });
+  }
+});
+
 app.post('/api/phone/transfers/:id/file', phone, upload.single('file'), (req, res) => {
   try {
     const command = commands.get(req.params.id);
@@ -1032,4 +1141,7 @@ server.listen(PORT, '0.0.0.0', () => {
       console.error('[startup] no saved device records are available; push wake cannot reach old phones until state.json is restored');
     }
   }, 3000);
+
+  const reconnectWakeTimer = setInterval(sendPeriodicReconnectWakes, RECONNECT_WAKE_INTERVAL_MS);
+  reconnectWakeTimer.unref?.();
 });
