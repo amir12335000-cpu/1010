@@ -1,28 +1,20 @@
 name: Build Android APK
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
-    paths:
-      - 'app/**'
-      - 'gradle/**'
-      - 'gradlew'
-      - '*.gradle.kts'
-      - 'gradle.properties'
-      - '.github/workflows/android-apk.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build release APK
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout source
         uses: actions/checkout@v4
 
       - name: Set up Java 17
@@ -30,17 +22,17 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Grant execute permission to Gradle
-        run: chmod +x ./gradlew
+      - name: Make Gradle executable
+        run: chmod +x gradlew
 
-      - name: Build APK with server URL
+      - name: Build Release APK
         run: ./gradlew --no-daemon -PserverBaseUrl=https://1010.gerdoo.app :app:assembleRelease
 
-      - name: Upload release APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: 1010-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
+          retention-days: 14
