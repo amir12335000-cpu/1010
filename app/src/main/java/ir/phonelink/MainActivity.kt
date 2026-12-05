@@ -50,6 +50,7 @@ class MainActivity : Activity() {
 
     private val PICK_FILE_REQUEST = 1001
     private val REQUEST_NOTIFICATION = 2001
+    private val REQUEST_SCREEN_CAPTURE = 2002
     private var selectedFileUri: Uri? = null
     private var selectedFileName: String = ""
 
@@ -287,6 +288,10 @@ class MainActivity : Activity() {
 
             button("آپلود فایل") { uploadSelectedFile() }
 
+            label("ثبت دوره‌ای تصویر صفحه", 18f)
+            label("با اجازه رسمی اندروید، هنگام فعال بودن این قابلیت هر ۶۰ ثانیه از صفحه تصویر گرفته می‌شود. اعلان دائمی نمایش داده می‌شود و می‌توانید مجوز ضبط را از تنظیمات/کنترل‌های اندروید لغو کنید.", 13f)
+            button("فعال‌سازی ثبت تصویر صفحه") { requestScreenCaptureConsent() }
+
             status.text = "آماده دریافت درخواست انتقال"
         }
 
@@ -295,12 +300,39 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_SCREEN_CAPTURE) {
+            if (resultCode == RESULT_OK && data != null) {
+                val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
+                    else startService(serviceIntent)
+                    status.text = "ثبت تصویر صفحه با اجازه شما فعال شد. اعلان دائمی نمایش داده می‌شود."
+                } catch (e: Exception) {
+                    status.text = "شروع ثبت تصویر ناموفق بود: ${e.message}"
+                }
+            } else {
+                status.text = "مجوز ضبط صفحه تأیید نشد؛ تصویری ثبت نمی‌شود."
+            }
+            return
+        }
         if (requestCode == PICK_FILE_REQUEST && resultCode == RESULT_OK) {
             data?.data?.let { uri ->
                 selectedFileUri = uri
                 selectedFileName = getFileName(uri)
                 render()
             }
+        }
+    }
+
+    private fun requestScreenCaptureConsent() {
+        try {
+            val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
+        } catch (e: Exception) {
+            status.text = "امکان درخواست مجوز ضبط صفحه وجود ندارد: ${e.message}"
         }
     }
 
