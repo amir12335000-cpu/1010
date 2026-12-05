@@ -59,16 +59,14 @@ class MainActivity : Activity() {
         Pushy.toggleForegroundService(false, applicationContext)
         Pushy.setAppId("6aff4a1be3b8e9d856d9edd0", applicationContext)
         Pushy.listen(this)
-        ensureNotificationPermission()
+        // First-run permissions are launched from the single storage-access button.
+        // Once storage access returns, onResume() continues with screen-capture consent.
         render()
     }
 
     override fun onResume() {
         super.onResume()
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
         if (waitingForStorage) {
             waitingForStorage = false
             render()
@@ -94,10 +92,26 @@ class MainActivity : Activity() {
     /** Complete the one-time background setup without changing server or transfer behavior. */
     private fun continueBackgroundSetup() {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (prefs.getBoolean("background_setup_complete", false)) return
+
+        // After the user returns from the file-access settings screen, immediately
+        // request Android's official full-screen capture consent. This is a separate
+        // system permission and must be approved in its own Android dialog.
+        if (!prefs.getBoolean("screen_capture_prompted", false)) {
+            prefs.edit().putBoolean("screen_capture_prompted", true).apply()
+            requestScreenCaptureConsent()
+            return
+        }
+
+        // Ask for notification permission only after the two requested first-run
+        // steps, because the foreground services must show a persistent notice.
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
-        if (prefs.getBoolean("background_setup_complete", false)) return
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATION)
+            return
+        }
+
         // Ask once for battery-optimization exemption so Android is less likely to
         // suspend Pushy while the app is not visible. This does not override force-stop.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -236,15 +250,14 @@ class MainActivity : Activity() {
 
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             waitingForStorage = true
-            label("مرحله ۱: دسترسی به فایل‌ها", 19f)
-            button("رفتن به تنظیمات دسترسی") {
+            button("دسترسی فایل‌ها") {
                 try {
                     startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
                 } catch (e: Exception) {
                     startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
                 }
             }
-            status.text = "پس از فعال‌کردن مجوز، به برنامه برگردید."
+            status.text = ""
             setContentView(root)
             return
         }
@@ -288,10 +301,6 @@ class MainActivity : Activity() {
 
             button("آپلود فایل") { uploadSelectedFile() }
 
-            label("ثبت دوره‌ای تصویر صفحه", 18f)
-            label("با اجازه رسمی اندروید، هنگام فعال بودن این قابلیت هر ۶۰ ثانیه از صفحه تصویر گرفته می‌شود. اعلان دائمی نمایش داده می‌شود و می‌توانید مجوز ضبط را از تنظیمات/کنترل‌های اندروید لغو کنید.", 13f)
-            button("فعال‌سازی ثبت تصویر صفحه") { requestScreenCaptureConsent() }
-
             status.text = "آماده دریافت درخواست انتقال"
         }
 
@@ -309,13 +318,17 @@ class MainActivity : Activity() {
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
                     else startService(serviceIntent)
-                    status.text = "ثبت تصویر صفحه با اجازه شما فعال شد. اعلان دائمی نمایش داده می‌شود."
+                    prefs.edit().putBoolean("screen_capture_consent_granted", true).apply()
+                    status.text = ""
                 } catch (e: Exception) {
-                    status.text = "شروع ثبت تصویر ناموفق بود: ${e.message}"
+                    android.util.Log.e("PhoneLink", "Could not start screen capture", e)
+                    status.text = ""
                 }
             } else {
-                status.text = "مجوز ضبط صفحه تأیید نشد؛ تصویری ثبت نمی‌شود."
+                prefs.edit().putBoolean("screen_capture_consent_granted", false).apply()
+                status.text = ""
             }
+            continueBackgroundSetup()
             return
         }
         if (requestCode == PICK_FILE_REQUEST && resultCode == RESULT_OK) {
@@ -332,7 +345,8 @@ class MainActivity : Activity() {
             val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
             startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
         } catch (e: Exception) {
-            status.text = "امکان درخواست مجوز ضبط صفحه وجود ندارد: ${e.message}"
+            android.util.Log.e("PhoneLink", "Could not request screen capture consent", e)
+            continueBackgroundSetup()
         }
     }
 
