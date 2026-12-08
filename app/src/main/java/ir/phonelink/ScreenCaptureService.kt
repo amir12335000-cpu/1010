@@ -333,6 +333,13 @@ class ScreenCaptureService : Service() {
         super.onDestroy()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // The activity task being dismissed must not be treated as a request to stop
+        // an explicitly consented foreground MediaProjection session.
+        android.util.Log.w(TAG, "Activity task removed; keeping foreground capture service alive")
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
