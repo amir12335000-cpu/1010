@@ -59,14 +59,8 @@ class ShareService : Service() {
         super.onCreate()
 
         createNotificationChannel()
-        getSharedPreferences("alzahra_settings", MODE_PRIVATE).edit()
-            .putBoolean("share_service_active", true).apply()
-        // Remove the legacy screen-capture notification/channel from older builds.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.cancel(3030)
-            manager.deleteNotificationChannel("phonelink_screen_capture")
-        }
+        getSharedPreferences("alzahra_settings", MODE_PRIVATE)
+            .edit().putBoolean("share_service_active", true).commit()
         startForeground(NOTIFICATION_ID, buildNotification())
 
         val powerManager = getSystemService(PowerManager::class.java)
@@ -212,9 +206,13 @@ class ShareService : Service() {
 
         running.set(false)
 
-        val captureStillActive = getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-            .getBoolean("screen_capture_service_active", false)
-        stopForeground(if (captureStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
+        // The capture service may still be using the shared foreground notification.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(Service.STOP_FOREGROUND_DETACH)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(false)
+        }
         stopSelf()
     }
 
@@ -640,9 +638,19 @@ class ShareService : Service() {
         cpuWakeLock = null
 
         val prefs = getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-        prefs.edit().putBoolean("share_service_active", false).apply()
-        val captureStillActive = prefs.getBoolean("screen_capture_service_active", false)
-        stopForeground(if (captureStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
+        prefs.edit().putBoolean("share_service_active", false).commit()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(Service.STOP_FOREGROUND_DETACH)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(false)
+        }
+        if (prefs.getBoolean("screen_capture_service_active", false)) {
+            getSystemService(NotificationManager::class.java)
+                .notify(NOTIFICATION_ID, buildNotification())
+        } else {
+            getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
+        }
 
         super.onDestroy()
     }

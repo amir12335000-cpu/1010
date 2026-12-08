@@ -20,8 +20,8 @@ android {
         buildConfigField("String", "SERVER_BASE_URL", "\"$escapedServerUrl\"")
         minSdk = 30
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 2
+        versionName = "1.1"
     }
 
     signingConfigs {

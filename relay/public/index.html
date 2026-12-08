@@ -624,6 +624,44 @@ function renderFiles(id, el, j) {
   wrap.scrollTop = previousScrollTop;
 }
 
+async function previewUploadedImage(transferId, fileName, button) {
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = 'در حال آماده‌سازی...';
+  try {
+    const ticket = await api('/api/admin/transfers/' + encodeURIComponent(transferId) + '/preview-ticket', {
+      method: 'POST', body: '{}'
+    });
+    if (!ticket.ticket) throw new Error('لینک پیش‌نمایش معتبر نیست');
+    const backdrop = document.createElement('div');
+    backdrop.className = 'preview-backdrop';
+    const panel = document.createElement('div');
+    panel.className = 'preview-panel';
+    const head = document.createElement('div');
+    head.className = 'preview-head';
+    const name = document.createElement('strong');
+    name.textContent = fileName || 'تصویر صفحه';
+    const close = document.createElement('button');
+    close.className = 'secondary';
+    close.textContent = 'بستن';
+    close.onclick = () => backdrop.remove();
+    const img = document.createElement('img');
+    img.alt = name.textContent;
+    img.src = '/api/admin/transfers/' + encodeURIComponent(transferId) +
+      '/preview?ticket=' + encodeURIComponent(ticket.ticket);
+    head.append(name, close);
+    panel.append(head, img);
+    backdrop.append(panel);
+    backdrop.addEventListener('click', event => { if (event.target === backdrop) backdrop.remove(); });
+    document.body.append(backdrop);
+  } catch (e) {
+    alert('نمایش تصویر انجام نشد: ' + e.message);
+  } finally {
+    button.disabled = false;
+    button.textContent = originalText;
+  }
+}
+
 async function loadTransfers() {
   if (transfersLoading) return;
   transfersLoading = true;
@@ -695,6 +733,14 @@ async function loadTransfers() {
           } catch (e) { alert(e.message); }
         };
         actions.append(c);
+      }
+
+      if (t.status === 'complete' && /^screen_.*\.(jpg|jpeg|png)$/i.test(t.name || '')) {
+        const preview = document.createElement('button');
+        preview.className = 'secondary';
+        preview.textContent = 'نمایش تصویر صفحه';
+        preview.onclick = () => previewUploadedImage(t.id, t.name, preview);
+        actions.append(preview);
       }
 
       if (t.status === 'complete') {
