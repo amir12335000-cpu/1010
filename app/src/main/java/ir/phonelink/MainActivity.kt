@@ -62,6 +62,10 @@ class MainActivity : Activity() {
         // First-run permissions are launched from the single storage-access button.
         // Once storage access returns, onResume() continues with screen-capture consent.
         render()
+        if (isXiaomiFamily() && !prefs.getBoolean("xiaomi_background_lock_guide_shown", false)) {
+            prefs.edit().putBoolean("xiaomi_background_lock_guide_shown", true).apply()
+            window.decorView.post { showXiaomiBackgroundLockGuide() }
+        }
     }
 
     override fun onResume() {
@@ -191,6 +195,40 @@ class MainActivity : Activity() {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
     }
 
+    private fun showXiaomiBackgroundLockGuide() {
+        AlertDialog.Builder(this)
+            .setTitle("جلوگیری از بسته‌شدن PhoneLink")
+            .setMessage(
+                "برای اینکه شیائومی هنگام «پاک‌سازی همه» برنامه PhoneLink را نبندد، " +
+                    "در برنامه امنیت (Security) این مسیر را باز کنید:\n\n" +
+                    "تنظیمات ⚙ ← Boost speed (افزایش سرعت) ← Lock apps (قفل برنامه‌ها)\n\n" +
+                    "سپس PhoneLink را در فهرست پیدا کنید و کلید آن را روشن کنید. " +
+                    "این قفلِ اجرای پس‌زمینه است و با قفل‌کردن خصوصی برنامه با رمز عبور فرق دارد."
+            )
+            .setPositiveButton("بازکردن برنامه امنیت") { _, _ -> openXiaomiSecurityApp() }
+            .setNegativeButton("بعداً", null)
+            .show()
+    }
+
+    private fun openXiaomiSecurityApp() {
+        try {
+            val launchIntent = packageManager.getLaunchIntentForPackage("com.miui.securitycenter")
+            if (launchIntent != null) {
+                startActivity(launchIntent)
+            } else {
+                AlertDialog.Builder(this)
+                    .setMessage("برنامه Security شیائومی پیدا نشد. آن را از فهرست برنامه‌های گوشی باز کنید.")
+                    .setPositiveButton("باشه", null)
+                    .show()
+            }
+        } catch (_: Exception) {
+            AlertDialog.Builder(this)
+                .setMessage("بازکردن برنامه Security ممکن نشد. آن را دستی از فهرست برنامه‌های گوشی باز کنید.")
+                .setPositiveButton("باشه", null)
+                .show()
+        }
+    }
+
     private fun openVendorAutostartSettings() {
         val candidates = listOf(
             Intent("miui.intent.action.OP_AUTO_START").setPackage("com.miui.securitycenter"),
@@ -256,6 +294,10 @@ class MainActivity : Activity() {
         status.textSize = 14f
         status.setPadding(0, 8, 0, 14)
         root.addView(status)
+
+        if (isXiaomiFamily()) {
+            button("محافظت از PhoneLink در شیائومی") { showXiaomiBackgroundLockGuide() }
+        }
 
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             waitingForStorage = true
