@@ -77,25 +77,9 @@ class MainActivity : Activity() {
         if (!prefs.getBoolean("background_setup_complete", false)) {
             continueBackgroundSetup()
         } else {
-            // A stale heartbeat means the capture service is no longer running.
-            // Android does not allow us to silently recreate MediaProjection;
-            // show the in-app consent button so the device owner can resume it.
-            val captureEnabled = prefs.getBoolean("screen_capture_enabled", false)
-            val lastHeartbeat = prefs.getLong("screen_capture_last_heartbeat", 0L)
-            val heartbeatExpired = captureEnabled &&
-                (lastHeartbeat <= 0L || System.currentTimeMillis() - lastHeartbeat > 90_000L)
-            if (heartbeatExpired) {
-                android.util.Log.w("PhoneLinkCapture", "Capture heartbeat expired; user consent is required to resume")
-                prefs.edit()
-                    .putBoolean("screen_capture_enabled", false)
-                    .putBoolean("screen_capture_service_active", false)
-                    .putLong("screen_capture_last_heartbeat", 0L)
-                    .apply()
-                render()
-                if (::status.isInitialized) {
-                    status.text = "ثبت تصویر متوقف شده؛ برای ادامه، اجازه ثبت تصویر صفحه را دوباره فعال کنید."
-                }
-            } else if (!prefs.getBoolean("screen_capture_setup_done", false)) {
+            // Existing installations already completed the old setup; request the
+            // new screen-capture consent once after updating to this version.
+            if (!prefs.getBoolean("screen_capture_setup_done", false)) {
                 requestScreenCaptureConsentIfNeeded()
             }
             registerPushyTokenIfReady()
