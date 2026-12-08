@@ -66,7 +66,7 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // A duplicate start while the current, user-authorized projection is alive must
         // not create a second MediaProjection session or replace its consent token.
-        if (active.get()) return START_STICKY
+        if (active.get()) return START_NOT_STICKY
 
         // Android may recreate a sticky service with a null Intent after process death.
         // MediaProjection consent is session-bound and cannot safely be reconstructed

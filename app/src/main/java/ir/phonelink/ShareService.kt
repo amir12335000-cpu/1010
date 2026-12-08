@@ -94,6 +94,15 @@ class ShareService : Service() {
         return START_STICKY
     }
 
+    /**
+     * The Activity task being swiped away must not stop this foreground transfer service.
+     * The manifest also declares stopWithTask=false; do not call stopSelf() here.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        android.util.Log.i("PhoneLink", "Activity task removed; foreground transfer service remains active")
+        super.onTaskRemoved(rootIntent)
+    }
+
     private fun commandLoop() {
 
         while (running.get()) {

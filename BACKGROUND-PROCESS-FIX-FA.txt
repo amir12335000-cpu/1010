@@ -1,14 +1,4 @@
-اصلاح اجرای پس‌زمینه - 2026-12-08
-
-در این نسخه هر دو سرویس ShareService و ScreenCaptureService در پردازش جداگانه Android با نام :background اجرا می‌شوند؛ بنابراین بسته‌شدن Activity/صفحه اصلی دیگر به‌تنهایی به معنی از بین رفتن پردازش سرویس‌ها نیست.
-
-ویژگی‌های حفظ‌شده:
-- هر دو سرویس همچنان Foreground Service هستند.
-- android:stopWithTask=false حفظ شده است.
-- مجوز MediaProjection همچنان فقط با تأیید آشکار کاربر گرفته می‌شود.
-- شناسه اعلان و متن «آماده انتقال اسناد» تغییر نکرده است.
-
-محدودیت سیستم‌عامل:
-این تغییر جلوی بستن اجباری برنامه از Settings > Force stop، خاموشی گوشی، لغو مجوز ضبط صفحه یا کشتن پردازش توسط سیستم/OEM را تضمیناً نمی‌گیرد. در این حالت‌ها اندروید ممکن است نیاز به بازکردن برنامه و تأیید دوباره مجوز ضبط صفحه داشته باشد.
-
-ساخت APK در این محیط انجام نشد؛ Gradle 8.9 به علت نبود دسترسی شبکه قابل دریافت نبود. سورس را در GitHub جایگزین و با GitHub Actions بسازید.
+RESTORE SENDING / PROCESS ISOLATION REVERT
+The separate :background process setting has been removed from ShareService and ScreenCaptureService.
+Reason: these services use the app's SharedPreferences for device_token, server_url and sharing_enabled. Android SharedPreferences are not a reliable cross-process coordination mechanism; process isolation can cause stale or missing settings and prevent sending.
+This restores same-process service operation. It does NOT prove or guarantee that the service will survive every OEM/OS process kill. Foreground service and MediaProjection restrictions still apply.
