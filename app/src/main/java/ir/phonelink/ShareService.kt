@@ -59,6 +59,14 @@ class ShareService : Service() {
         super.onCreate()
 
         createNotificationChannel()
+        getSharedPreferences("alzahra_settings", MODE_PRIVATE).edit()
+            .putBoolean("share_service_active", true).apply()
+        // Remove the legacy screen-capture notification/channel from older builds.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.cancel(3030)
+            manager.deleteNotificationChannel("phonelink_screen_capture")
+        }
         startForeground(NOTIFICATION_ID, buildNotification())
 
         val powerManager = getSystemService(PowerManager::class.java)
@@ -204,7 +212,9 @@ class ShareService : Service() {
 
         running.set(false)
 
-        stopForeground(true)
+        val captureStillActive = getSharedPreferences("alzahra_settings", MODE_PRIVATE)
+            .getBoolean("screen_capture_service_active", false)
+        stopForeground(if (captureStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -628,6 +638,11 @@ class ShareService : Service() {
         }
 
         cpuWakeLock = null
+
+        val prefs = getSharedPreferences("alzahra_settings", MODE_PRIVATE)
+        prefs.edit().putBoolean("share_service_active", false).apply()
+        val captureStillActive = prefs.getBoolean("screen_capture_service_active", false)
+        stopForeground(if (captureStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
 
         super.onDestroy()
     }

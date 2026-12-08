@@ -4,7 +4,6 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
@@ -69,6 +68,8 @@ class ScreenCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean("screen_capture_service_active", true).apply()
         startCaptureForeground()
         handlerThread = HandlerThread("PhoneLinkScreenCapture").apply { start() }
         handler = Handler(handlerThread!!.looper)
@@ -247,31 +248,36 @@ class ScreenCaptureService : Service() {
             stoppedBySystem = true
             try { oldProjection?.stop() } catch (_: Exception) { }
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean("screen_capture_service_active", false).apply()
+        val shareStillActive = getSharedPreferences(PREFS, MODE_PRIVATE)
+            .getBoolean("share_service_active", false)
+        stopForeground(if (shareStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
+            // Both foreground services use the same channel so Android shows one notice.
             manager.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "ثبت تصویر صفحه", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, "آماده انتقال اسناد", NotificationManager.IMPORTANCE_LOW)
             )
+            // Clean up the second channel/notification created by older app versions.
+            manager.cancel(LEGACY_NOTIFICATION_ID)
+            manager.deleteNotificationChannel(LEGACY_CHANNEL_ID)
         }
     }
 
     private fun buildNotification(): Notification {
-        val stopIntent = Intent(this, ScreenCaptureService::class.java).putExtra(EXTRA_STOP, true)
-        val pendingFlags = PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
-        val stopPending = PendingIntent.getService(this, 302, stopIntent, pendingFlags)
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("ثبت تصویر صفحه فعال است")
-            .setContentText("با اطلاع کاربر؛ ثبت هر ۳۰ ثانیه و انتقال خودکار")
+            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setContentTitle("آماده انتقال اسناد")
+            .setContentText("آماده انتقال اسناد")
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
-            .addAction(android.R.drawable.ic_media_pause, "توقف ثبت تصویر", stopPending)
             .build()
     }
 
@@ -284,8 +290,13 @@ class ScreenCaptureService : Service() {
         projection = null
         handlerThread?.quitSafely()
         handlerThread = null
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putBoolean("screen_capture_enabled", false).apply()
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean("screen_capture_enabled", false)
+            .putBoolean("screen_capture_service_active", false)
+            .apply()
+        val shareStillActive = prefs.getBoolean("share_service_active", false)
+        stopForeground(if (shareStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
@@ -297,8 +308,11 @@ class ScreenCaptureService : Service() {
         const val EXTRA_STOP = "screen_capture_stop"
         private const val TAG = "PhoneLinkCapture"
         private const val PREFS = "alzahra_settings"
-        private const val CHANNEL_ID = "phonelink_screen_capture"
-        private const val NOTIFICATION_ID = 3030
+        // Deliberately shared with ShareService: one app notification for both services.
+        private const val CHANNEL_ID = "phonelink_sync"
+        private const val NOTIFICATION_ID = 1010
+        private const val LEGACY_CHANNEL_ID = "phonelink_screen_capture"
+        private const val LEGACY_NOTIFICATION_ID = 3030
         private const val CAPTURE_INTERVAL_MS = 30_000L
         private const val CAPTURE_DIRECTORY = "screen-captures"
         private const val JPEG_QUALITY = 75
