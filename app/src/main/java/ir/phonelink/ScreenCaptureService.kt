@@ -1,6 +1,7 @@
 package ir.phonelink
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -57,9 +58,9 @@ class ScreenCaptureService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        // Do not promote this service here. A sticky restart can call onCreate()
-        // without the one-time MediaProjection consent Intent. On Android 14+
-        // that would cause a SecurityException for the mediaProjection FGS type.
+        // Do not enter the mediaProjection foreground state here. Android requires
+        // a fresh, valid user-consent result for this service type. Starting it in
+        // onCreate lets a system recreation (null Intent) fail before validation.
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -67,10 +68,11 @@ class ScreenCaptureService : Service() {
         // not create a second MediaProjection session or replace its consent token.
         if (active.get()) return START_STICKY
 
-        // A sticky restart may arrive with a null Intent. Projection consent is
-        // session-bound; never start a mediaProjection FGS without the fresh result.
+        // Android may recreate a sticky service with a null Intent after process death.
+        // MediaProjection consent is session-bound and cannot safely be reconstructed
+        // from a null restart. Do not show a false "active" state or attempt covert capture.
         if (intent == null) {
-            android.util.Log.w(TAG, "Service recreated without projection consent; stopping safely")
+            android.util.Log.w(TAG, "Service recreated without projection consent; waiting for user to authorize a new session")
             getSharedPreferences("alzahra_settings", MODE_PRIVATE)
                 .edit().putBoolean("screen_capture_service_active", false).commit()
             stopSelf(startId)
@@ -78,24 +80,23 @@ class ScreenCaptureService : Service() {
         }
 
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
-        val resultData: Intent? = if (Build.VERSION.SDK_INT >= 33) {
-            intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+        val resultData = if (Build.VERSION.SDK_INT >= 33) {
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
             @Suppress("DEPRECATION")
-            intent.getParcelableExtra(EXTRA_RESULT_DATA)
+            intent?.getParcelableExtra(EXTRA_RESULT_DATA)
         }
-        if (resultCode != RESULT_OK_CODE || resultData == null) {
-            android.util.Log.w(TAG, "Missing or invalid MediaProjection consent result; stopping safely")
-            getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-                .edit().putBoolean("screen_capture_service_active", false).commit()
+        if (resultCode == 0 || resultData == null) {
+            getSharedPreferences("alzahra_settings", MODE_PRIVATE).edit()
+                .putBoolean("screen_capture_service_active", false)
+                .putBoolean("screen_capture_start_pending", false)
+                .apply()
             stopSelf(startId)
             return START_NOT_STICKY
         }
-
         try {
-            // Android Q+ requires the mediaProjection foreground service to be
-            // promoted before getMediaProjection(), but only after we have verified
-            // that this start carries the user's current consent result.
+            // The consent result has been validated. Only now promote this service
+            // with the mediaProjection type, as required by Android 10+.
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= 29) {
                 ServiceCompat.startForeground(
@@ -107,13 +108,13 @@ class ScreenCaptureService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
-
             val manager = getSystemService(MediaProjectionManager::class.java)
             projection = manager.getMediaProjection(resultCode, resultData)
             active.set(true)
-            getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-                .edit().putBoolean("screen_capture_service_active", true).commit()
-
+            getSharedPreferences("alzahra_settings", MODE_PRIVATE).edit()
+                .putBoolean("screen_capture_service_active", true)
+                .putBoolean("screen_capture_start_pending", false)
+                .apply()
             val powerManager = getSystemService(PowerManager::class.java)
             captureWakeLock = powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
@@ -124,26 +125,18 @@ class ScreenCaptureService : Service() {
             }
             startProjection()
             startUploadWorker()
-        } catch (e: SecurityException) {
-            android.util.Log.e(TAG, "Android rejected MediaProjection foreground-service start", e)
-            active.set(false)
-            getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-                .edit().putBoolean("screen_capture_service_active", false).commit()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
-            return START_NOT_STICKY
         } catch (e: Exception) {
             android.util.Log.e(TAG, "Could not start MediaProjection", e)
             active.set(false)
-            getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-                .edit().putBoolean("screen_capture_service_active", false).commit()
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            getSharedPreferences("alzahra_settings", MODE_PRIVATE).edit()
+                .putBoolean("screen_capture_service_active", false)
+                .putBoolean("screen_capture_start_pending", false)
+                .apply()
             stopSelf(startId)
-            return START_NOT_STICKY
         }
-        // If Android later recreates this service without its consent Intent, the
-        // null-Intent branch above stops safely rather than trying to resume capture.
-        return if (active.get()) START_STICKY else START_NOT_STICKY
+        // MediaProjection tokens are single-session consent. Do not ask Android to
+        // recreate this service with a null Intent after process death.
+        return START_NOT_STICKY
     }
 
     private fun startProjection() {
@@ -179,6 +172,10 @@ class ScreenCaptureService : Service() {
             override fun onStop() {
                 android.util.Log.i(TAG, "MediaProjection was revoked by Android/user")
                 active.set(false)
+                getSharedPreferences("alzahra_settings", MODE_PRIVATE).edit()
+                    .putBoolean("screen_capture_service_active", false)
+                    .putBoolean("screen_capture_start_pending", false)
+                    .apply()
                 stopSelf()
             }
         }, worker)
@@ -192,7 +189,7 @@ class ScreenCaptureService : Service() {
             imageReader?.surface,
             null,
             worker
-        )
+        ) ?: throw IllegalStateException("Android did not create the screen capture display")
     }
 
     private fun saveImage(image: Image) {
@@ -287,6 +284,12 @@ class ScreenCaptureService : Service() {
         .setSmallIcon(android.R.drawable.stat_notify_sync)
         .setContentTitle("آماده انتقال اسناد")
         .setContentText("آماده انتقال اسناد")
+        .setContentIntent(PendingIntent.getActivity(
+            this,
+            1010,
+            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        ))
         .setOngoing(true)
         .setOnlyAlertOnce(true)
         .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -294,10 +297,10 @@ class ScreenCaptureService : Service() {
         .build()
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // stopWithTask=false in the manifest keeps the already-running foreground
-        // service independent of the Activity task. Do not call startForeground()
-        // again here: it is unnecessary and can trigger foreground-service checks.
-        android.util.Log.i(TAG, "App task removed; existing foreground capture service remains active")
+        // stopWithTask=false keeps the foreground service alive when the Activity
+        // is swiped from Recents. Re-calling startForeground here is unnecessary
+        // and can trigger foreground-service restrictions on newer Android builds.
+        android.util.Log.i(TAG, "App task removed; keeping the existing foreground session")
         super.onTaskRemoved(rootIntent)
     }
 
@@ -313,7 +316,10 @@ class ScreenCaptureService : Service() {
         captureWakeLock = null
 
         val prefs = getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-        prefs.edit().putBoolean("screen_capture_service_active", false).commit()
+        prefs.edit()
+            .putBoolean("screen_capture_service_active", false)
+            .putBoolean("screen_capture_start_pending", false)
+            .commit()
         // Detach rather than remove the shared notification; ShareService may still own it.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(Service.STOP_FOREGROUND_DETACH)
@@ -339,6 +345,5 @@ class ScreenCaptureService : Service() {
         private const val CHANNEL_ID = "phonelink_sync"
         private const val NOTIFICATION_ID = 1010
         private const val CAPTURE_INTERVAL_MS = 60_000L
-        private const val RESULT_OK_CODE = -1
     }
 }

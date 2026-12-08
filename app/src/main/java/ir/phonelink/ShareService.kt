@@ -1,6 +1,7 @@
 package ir.phonelink
 
 import android.app.Notification
+import android.app.PendingIntent
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -610,6 +611,12 @@ class ShareService : Service() {
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("آماده انتقال اسناد")
             .setContentText("آماده انتقال اسناد")
+            .setContentIntent(PendingIntent.getActivity(
+                this,
+                1010,
+                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            ))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)

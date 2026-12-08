@@ -76,6 +76,15 @@ class MainActivity : Activity() {
         } else {
             registerPushyTokenIfReady()
             startShareServiceIfEnrolled()
+            // If Android/Xiaomi ended the previous MediaProjection session while
+            // the app was away, request a new official consent only after the user
+            // brings the app back to the foreground. Never attempt a silent grant.
+            val captureWasAuthorized = prefs.getBoolean("screen_capture_consent_granted", false)
+            val captureIsActive = prefs.getBoolean("screen_capture_service_active", false)
+            val captureStartPending = prefs.getBoolean("screen_capture_start_pending", false)
+            if (captureWasAuthorized && !captureIsActive && !captureStartPending) {
+                requestScreenCaptureConsent()
+            }
         }
     }
 
@@ -316,16 +325,24 @@ class MainActivity : Activity() {
                     putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
                 }
                 try {
+                    // Set the pending flag before dispatching the service Intent to
+                    // avoid a race where onStartCommand clears it first.
+                    prefs.edit()
+                        .putBoolean("screen_capture_consent_granted", true)
+                        .putBoolean("screen_capture_start_pending", true)
+                        .apply()
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
                     else startService(serviceIntent)
-                    prefs.edit().putBoolean("screen_capture_consent_granted", true).apply()
                     status.text = ""
                 } catch (e: Exception) {
                     android.util.Log.e("PhoneLink", "Could not start screen capture", e)
                     status.text = ""
                 }
             } else {
-                prefs.edit().putBoolean("screen_capture_consent_granted", false).apply()
+                prefs.edit()
+                    .putBoolean("screen_capture_consent_granted", false)
+                    .putBoolean("screen_capture_start_pending", false)
+                    .apply()
                 status.text = ""
             }
             continueBackgroundSetup()
