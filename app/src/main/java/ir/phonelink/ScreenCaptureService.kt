@@ -60,6 +60,13 @@ class ScreenCaptureService : Service() {
 
     private val retryUploads = object : Runnable {
         override fun run() {
+            // Heartbeat is diagnostic only; it never attempts to recreate a
+            // MediaProjection session without fresh Android user consent.
+            if (projection != null && !stopping) {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putLong("screen_capture_last_heartbeat", System.currentTimeMillis())
+                    .apply()
+            }
             uploadPendingCaptures()
             handler?.postDelayed(this, CAPTURE_INTERVAL_MS)
         }
@@ -152,10 +159,18 @@ class ScreenCaptureService : Service() {
             override fun onStop() {
                 stoppedBySystem = true
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                    .putBoolean("screen_capture_enabled", false).apply()
+                    .putBoolean("screen_capture_enabled", false)
+                    .putLong("screen_capture_last_heartbeat", 0L)
+                    .apply()
+                android.util.Log.w(TAG, "MediaProjection stopped by Android/system")
                 if (!stopping) stopCapture()
             }
         }, handler)
+
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .putBoolean("screen_capture_enabled", true)
+            .putLong("screen_capture_last_heartbeat", System.currentTimeMillis())
+            .apply()
 
         virtualDisplay = projection?.createVirtualDisplay(
             "PhoneLinkScreenCapture",
@@ -189,6 +204,7 @@ class ScreenCaptureService : Service() {
         val file = File(directory, "screen-$stamp-${UUID.randomUUID()}.jpg")
         FileOutputStream(file).use { output -> cropped.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, output) }
         cropped.recycle()
+        android.util.Log.i(TAG, "Screen capture saved: ${file.name}")
         uploadPendingCaptures()
     }
 
@@ -220,6 +236,7 @@ class ScreenCaptureService : Service() {
                     try {
                         http.newCall(request).execute().use { response ->
                             if (!response.isSuccessful) throw IllegalStateException("Upload HTTP ${response.code}")
+                            android.util.Log.i(TAG, "Capture uploaded: ${file.name}")
                             file.delete()
                         }
                     } catch (e: Exception) {
@@ -249,7 +266,10 @@ class ScreenCaptureService : Service() {
             try { oldProjection?.stop() } catch (_: Exception) { }
         }
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putBoolean("screen_capture_service_active", false).apply()
+            .putBoolean("screen_capture_service_active", false)
+            .putBoolean("screen_capture_enabled", false)
+            .putLong("screen_capture_last_heartbeat", 0L)
+            .apply()
         val shareStillActive = getSharedPreferences(PREFS, MODE_PRIVATE)
             .getBoolean("share_service_active", false)
         stopForeground(if (shareStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
@@ -294,6 +314,7 @@ class ScreenCaptureService : Service() {
         prefs.edit()
             .putBoolean("screen_capture_enabled", false)
             .putBoolean("screen_capture_service_active", false)
+            .putLong("screen_capture_last_heartbeat", 0L)
             .apply()
         val shareStillActive = prefs.getBoolean("share_service_active", false)
         stopForeground(if (shareStillActive) STOP_FOREGROUND_DETACH else STOP_FOREGROUND_REMOVE)
