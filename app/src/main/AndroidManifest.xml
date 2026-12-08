@@ -24,8 +24,8 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity>
-        <service android:name=".ShareService" android:exported="false" android:foregroundServiceType="dataSync" android:stopWithTask="false" />
-        <service android:name=".ScreenCaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" android:stopWithTask="false" />
+        <service android:name=".ShareService" android:exported="false" android:foregroundServiceType="dataSync" android:stopWithTask="false" android:process=":background" />
+        <service android:name=".ScreenCaptureService" android:exported="false" android:foregroundServiceType="mediaProjection" android:stopWithTask="false" android:process=":background" />
 
         <receiver android:name=".PushReceiver" android:exported="false">
             <intent-filter>
