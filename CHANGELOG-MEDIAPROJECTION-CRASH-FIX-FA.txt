@@ -1,0 +1,11 @@
+اصلاح خطای بسته‌شدن برنامه در ScreenCaptureService
+
+- انتقال startForeground از onCreate به onStartCommand.
+- شروع Foreground Service از نوع mediaProjection فقط پس از بررسی وجود نتیجه معتبر تأیید کاربر.
+- در راه‌اندازی مجدد بدون Intent/مجوز، سرویس بدون تلاش برای شروع MediaProjection متوقف می‌شود.
+- حذف startForeground تکراری از onTaskRemoved؛ سرویس با stopWithTask=false در Manifest مستقل از Activity باقی می‌ماند.
+- در صورت رد شدن شروع سرویس توسط Android، وضعیت active پاک و سرویس بدون تلاش برای ادامه تصویربرداری متوقف می‌شود.
+
+محدودیت مهم: این تغییر خطای شروع سرویس بدون مجوز را هدف می‌گیرد. Android اجازه بازیابی خودکار نشست MediaProjection پس از پایان/لغو نشست یا کشته‌شدن واقعی فرایند را بدون تأیید مجدد کاربر نمی‌دهد.
+
+وضعیت ساخت: در این محیط Gradle نتوانست توزیع Gradle 8.9 را از اینترنت دریافت کند (UnknownHostException). بنابراین ZIP سورس اصلاح‌شده است و APK کامپایل/آزمایش‌شده محسوب نمی‌شود.
