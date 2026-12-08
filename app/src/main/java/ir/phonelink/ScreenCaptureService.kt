@@ -74,8 +74,22 @@ class ScreenCaptureService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (active.get()) return START_NOT_STICKY
-        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
+        // A duplicate start while the current, user-authorized projection is alive must
+        // not create a second MediaProjection session or replace its consent token.
+        if (active.get()) return START_STICKY
+
+        // Android may recreate a sticky service with a null Intent after process death.
+        // MediaProjection consent is session-bound and cannot safely be reconstructed
+        // from a null restart. Do not show a false "active" state or attempt covert capture.
+        if (intent == null) {
+            android.util.Log.w(TAG, "Service recreated without projection consent; waiting for user to authorize a new session")
+            getSharedPreferences("alzahra_settings", MODE_PRIVATE)
+                .edit().putBoolean("screen_capture_service_active", false).commit()
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
         val resultData = if (Build.VERSION.SDK_INT >= 33) {
             intent?.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
         } else {
@@ -105,7 +119,9 @@ class ScreenCaptureService : Service() {
             active.set(false)
             stopSelf()
         }
-        return START_NOT_STICKY
+        // Ask Android to recreate the foreground service if its process is reclaimed.
+        // A recreated service still needs a fresh user consent if the projection ended.
+        return if (active.get()) START_STICKY else START_NOT_STICKY
     }
 
     private fun startProjection() {
@@ -257,7 +273,26 @@ class ScreenCaptureService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Swiping the activity away must not stop this user-consented foreground capture.
-        android.util.Log.i(TAG, "App task removed; keeping foreground capture service running")
+        // Reassert the foreground-service notification using the existing projection;
+        // this does not create a new projection or request another permission.
+        android.util.Log.i(TAG, "App task removed; reaffirming active foreground capture service")
+        if (active.get()) {
+            try {
+                val notification = buildNotification()
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ServiceCompat.startForeground(
+                        this,
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            } catch (e: Exception) {
+                android.util.Log.e(TAG, "Could not reaffirm foreground capture service", e)
+            }
+        }
         super.onTaskRemoved(rootIntent)
     }
 
