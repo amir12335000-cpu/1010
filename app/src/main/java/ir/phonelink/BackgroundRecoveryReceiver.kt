@@ -8,9 +8,7 @@ import android.os.Build
 import android.os.Environment
 import android.util.Log
 
-/** Restarts only the ordinary transfer service after a device reboot or app update.
- * MediaProjection is deliberately NOT restarted here: Android requires fresh user consent.
- */
+/** Restarts the ordinary transfer service after a device reboot or app update. */
 class BackgroundRecoveryReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val action = intent.action ?: return

@@ -31,7 +31,7 @@ OUTBOX = APP_DIR / "outbox.json"
 SECTION_FILE = APP_DIR / "scan_sections.json"
 WORKER_MUTEX = r"Local\AlzahraStudentBackgroundWorker"
 OUTBOX_MUTEX = r"Local\AlzahraStudentOutboxLock"
-MAX_FILES, MAX_FOLDERS = (2**63 - 1), 50000
+MAX_FILES, MAX_FOLDERS = 20000, 50000
 SECTION_FILE_LIMIT = 1000
 SCAN_CACHE_SECONDS = 30
 

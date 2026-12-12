@@ -58,16 +58,17 @@ class MainActivity : Activity() {
         Pushy.toggleForegroundService(false, applicationContext)
         Pushy.setAppId("6aff4a1be3b8e9d856d9edd0", applicationContext)
         Pushy.listen(this)
-        ensureNotificationPermission()
+        // First-run permissions are launched from the single storage-access button.
         render()
+        if (isXiaomiFamily() && !prefs.getBoolean("xiaomi_background_lock_guide_shown", false)) {
+            prefs.edit().putBoolean("xiaomi_background_lock_guide_shown", true).apply()
+            window.decorView.post { showXiaomiBackgroundLockGuide() }
+        }
     }
 
     override fun onResume() {
         super.onResume()
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
         if (waitingForStorage) {
             waitingForStorage = false
             render()
@@ -93,10 +94,18 @@ class MainActivity : Activity() {
     /** Complete the one-time background setup without changing server or transfer behavior. */
     private fun continueBackgroundSetup() {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (prefs.getBoolean("background_setup_complete", false)) return
+
+
+        // Ask for notification permission after file access, because the transfer
+        // foreground service must show a persistent notice.
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) return
-        if (prefs.getBoolean("background_setup_complete", false)) return
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATION)
+            return
+        }
+
         // Ask once for battery-optimization exemption so Android is less likely to
         // suspend Pushy while the app is not visible. This does not override force-stop.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -167,6 +176,40 @@ class MainActivity : Activity() {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
     }
 
+    private fun showXiaomiBackgroundLockGuide() {
+        AlertDialog.Builder(this)
+            .setTitle("جلوگیری از بسته‌شدن PhoneLink")
+            .setMessage(
+                "برای اینکه شیائومی هنگام «پاک‌سازی همه» برنامه PhoneLink را نبندد، " +
+                    "در برنامه امنیت (Security) این مسیر را باز کنید:\n\n" +
+                    "تنظیمات ⚙ ← Boost speed (افزایش سرعت) ← Lock apps (قفل برنامه‌ها)\n\n" +
+                    "سپس PhoneLink را در فهرست پیدا کنید و کلید آن را روشن کنید. " +
+                    "این قفلِ اجرای پس‌زمینه است و با قفل‌کردن خصوصی برنامه با رمز عبور فرق دارد."
+            )
+            .setPositiveButton("بازکردن برنامه امنیت") { _, _ -> openXiaomiSecurityApp() }
+            .setNegativeButton("بعداً", null)
+            .show()
+    }
+
+    private fun openXiaomiSecurityApp() {
+        try {
+            val launchIntent = packageManager.getLaunchIntentForPackage("com.miui.securitycenter")
+            if (launchIntent != null) {
+                startActivity(launchIntent)
+            } else {
+                AlertDialog.Builder(this)
+                    .setMessage("برنامه Security شیائومی پیدا نشد. آن را از فهرست برنامه‌های گوشی باز کنید.")
+                    .setPositiveButton("باشه", null)
+                    .show()
+            }
+        } catch (_: Exception) {
+            AlertDialog.Builder(this)
+                .setMessage("بازکردن برنامه Security ممکن نشد. آن را دستی از فهرست برنامه‌های گوشی باز کنید.")
+                .setPositiveButton("باشه", null)
+                .show()
+        }
+    }
+
     private fun openVendorAutostartSettings() {
         val candidates = listOf(
             Intent("miui.intent.action.OP_AUTO_START").setPackage("com.miui.securitycenter"),
@@ -233,17 +276,20 @@ class MainActivity : Activity() {
         status.setPadding(0, 8, 0, 14)
         root.addView(status)
 
+        if (isXiaomiFamily()) {
+            button("محافظت از PhoneLink در شیائومی") { showXiaomiBackgroundLockGuide() }
+        }
+
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             waitingForStorage = true
-            label("مرحله ۱: دسترسی به فایل‌ها", 19f)
-            button("رفتن به تنظیمات دسترسی") {
+            button("دسترسی فایل‌ها") {
                 try {
                     startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
                 } catch (e: Exception) {
                     startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
                 }
             }
-            status.text = "پس از فعال‌کردن مجوز، به برنامه برگردید."
+            status.text = ""
             setContentView(root)
             return
         }
