@@ -633,7 +633,7 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
       }
       stage.files.push(...incomingFiles);
       stage.folders.push(...incomingFolders);
-      if (stage.files.length > 20000) stage.files.length = 20000;
+      // File-count cap removed; retain folder cap.
       if (stage.folders.length > 50000) stage.folders.length = 50000;
       stage.receivedChunks = chunkIndex + 1;
       command.receivedChunks = stage.receivedChunks;
@@ -659,7 +659,7 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
     }
 
     // Backward compatibility for existing Android clients sending one complete body.
-    req.device.files = incomingFiles.slice(0, 20000);
+    req.device.files = incomingFiles;
     req.device.folders = incomingFolders.slice(0, 50000);
     req.device.filesUpdatedAt = Date.now();
     command.status = 'complete';

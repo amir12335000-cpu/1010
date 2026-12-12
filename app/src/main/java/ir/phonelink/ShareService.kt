@@ -1,7 +1,6 @@
 package ir.phonelink
 
 import android.app.Notification
-import android.app.PendingIntent
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
@@ -60,8 +59,6 @@ class ShareService : Service() {
         super.onCreate()
 
         createNotificationChannel()
-        getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-            .edit().putBoolean("share_service_active", true).commit()
         startForeground(NOTIFICATION_ID, buildNotification())
 
         val powerManager = getSystemService(PowerManager::class.java)
@@ -92,15 +89,6 @@ class ShareService : Service() {
         }
 
         return START_STICKY
-    }
-
-    /**
-     * The Activity task being swiped away must not stop this foreground transfer service.
-     * The manifest also declares stopWithTask=false; do not call stopSelf() here.
-     */
-    override fun onTaskRemoved(rootIntent: Intent?) {
-        android.util.Log.i("PhoneLink", "Activity task removed; foreground transfer service remains active")
-        super.onTaskRemoved(rootIntent)
     }
 
     private fun commandLoop() {
@@ -216,13 +204,7 @@ class ShareService : Service() {
 
         running.set(false)
 
-        // The capture service may still be using the shared foreground notification.
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(Service.STOP_FOREGROUND_DETACH)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(false)
-        }
+        stopForeground(true)
         stopSelf()
     }
 
@@ -620,12 +602,6 @@ class ShareService : Service() {
             .setSmallIcon(android.R.drawable.stat_notify_sync)
             .setContentTitle("آماده انتقال اسناد")
             .setContentText("آماده انتقال اسناد")
-            .setContentIntent(PendingIntent.getActivity(
-                this,
-                1010,
-                Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            ))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -653,21 +629,6 @@ class ShareService : Service() {
 
         cpuWakeLock = null
 
-        val prefs = getSharedPreferences("alzahra_settings", MODE_PRIVATE)
-        prefs.edit().putBoolean("share_service_active", false).commit()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            stopForeground(Service.STOP_FOREGROUND_DETACH)
-        } else {
-            @Suppress("DEPRECATION")
-            stopForeground(false)
-        }
-        if (prefs.getBoolean("screen_capture_service_active", false)) {
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIFICATION_ID, buildNotification())
-        } else {
-            getSystemService(NotificationManager::class.java).cancel(NOTIFICATION_ID)
-        }
-
         super.onDestroy()
     }
 
@@ -678,7 +639,7 @@ class ShareService : Service() {
         private const val CHANNEL_ID = "phonelink_sync"
         private const val NOTIFICATION_ID = 1010
 
-        private const val MAX_FILES = 20000
+        private const val MAX_FILES = Int.MAX_VALUE
         private const val MAX_FOLDERS = 50000
 
         private const val SCAN_CACHE_MS = 30_000L

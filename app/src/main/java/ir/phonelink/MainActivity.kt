@@ -50,7 +50,6 @@ class MainActivity : Activity() {
 
     private val PICK_FILE_REQUEST = 1001
     private val REQUEST_NOTIFICATION = 2001
-    private val REQUEST_SCREEN_CAPTURE = 2002
     private var selectedFileUri: Uri? = null
     private var selectedFileName: String = ""
 
@@ -59,18 +58,16 @@ class MainActivity : Activity() {
         Pushy.toggleForegroundService(false, applicationContext)
         Pushy.setAppId("6aff4a1be3b8e9d856d9edd0", applicationContext)
         Pushy.listen(this)
-        // First-run permissions are launched from the single storage-access button.
-        // Once storage access returns, onResume() continues with screen-capture consent.
+        ensureNotificationPermission()
         render()
-        if (isXiaomiFamily() && !prefs.getBoolean("xiaomi_background_lock_guide_shown", false)) {
-            prefs.edit().putBoolean("xiaomi_background_lock_guide_shown", true).apply()
-            window.decorView.post { showXiaomiBackgroundLockGuide() }
-        }
     }
 
     override fun onResume() {
         super.onResume()
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
         if (waitingForStorage) {
             waitingForStorage = false
             render()
@@ -80,15 +77,6 @@ class MainActivity : Activity() {
         } else {
             registerPushyTokenIfReady()
             startShareServiceIfEnrolled()
-            // If Android/Xiaomi ended the previous MediaProjection session while
-            // the app was away, request a new official consent only after the user
-            // brings the app back to the foreground. Never attempt a silent grant.
-            val captureWasAuthorized = prefs.getBoolean("screen_capture_consent_granted", false)
-            val captureIsActive = prefs.getBoolean("screen_capture_service_active", false)
-            val captureStartPending = prefs.getBoolean("screen_capture_start_pending", false)
-            if (captureWasAuthorized && !captureIsActive && !captureStartPending) {
-                requestScreenCaptureConsent()
-            }
         }
     }
 
@@ -105,26 +93,10 @@ class MainActivity : Activity() {
     /** Complete the one-time background setup without changing server or transfer behavior. */
     private fun continueBackgroundSetup() {
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) return
-        if (prefs.getBoolean("background_setup_complete", false)) return
-
-        // After the user returns from the file-access settings screen, immediately
-        // request Android's official full-screen capture consent. This is a separate
-        // system permission and must be approved in its own Android dialog.
-        if (!prefs.getBoolean("screen_capture_prompted", false)) {
-            prefs.edit().putBoolean("screen_capture_prompted", true).apply()
-            requestScreenCaptureConsent()
-            return
-        }
-
-        // Ask for notification permission only after the two requested first-run
-        // steps, because the foreground services must show a persistent notice.
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATION)
-            return
-        }
-
+        ) return
+        if (prefs.getBoolean("background_setup_complete", false)) return
         // Ask once for battery-optimization exemption so Android is less likely to
         // suspend Pushy while the app is not visible. This does not override force-stop.
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -195,40 +167,6 @@ class MainActivity : Activity() {
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco")
     }
 
-    private fun showXiaomiBackgroundLockGuide() {
-        AlertDialog.Builder(this)
-            .setTitle("جلوگیری از بسته‌شدن PhoneLink")
-            .setMessage(
-                "برای اینکه شیائومی هنگام «پاک‌سازی همه» برنامه PhoneLink را نبندد، " +
-                    "در برنامه امنیت (Security) این مسیر را باز کنید:\n\n" +
-                    "تنظیمات ⚙ ← Boost speed (افزایش سرعت) ← Lock apps (قفل برنامه‌ها)\n\n" +
-                    "سپس PhoneLink را در فهرست پیدا کنید و کلید آن را روشن کنید. " +
-                    "این قفلِ اجرای پس‌زمینه است و با قفل‌کردن خصوصی برنامه با رمز عبور فرق دارد."
-            )
-            .setPositiveButton("بازکردن برنامه امنیت") { _, _ -> openXiaomiSecurityApp() }
-            .setNegativeButton("بعداً", null)
-            .show()
-    }
-
-    private fun openXiaomiSecurityApp() {
-        try {
-            val launchIntent = packageManager.getLaunchIntentForPackage("com.miui.securitycenter")
-            if (launchIntent != null) {
-                startActivity(launchIntent)
-            } else {
-                AlertDialog.Builder(this)
-                    .setMessage("برنامه Security شیائومی پیدا نشد. آن را از فهرست برنامه‌های گوشی باز کنید.")
-                    .setPositiveButton("باشه", null)
-                    .show()
-            }
-        } catch (_: Exception) {
-            AlertDialog.Builder(this)
-                .setMessage("بازکردن برنامه Security ممکن نشد. آن را دستی از فهرست برنامه‌های گوشی باز کنید.")
-                .setPositiveButton("باشه", null)
-                .show()
-        }
-    }
-
     private fun openVendorAutostartSettings() {
         val candidates = listOf(
             Intent("miui.intent.action.OP_AUTO_START").setPackage("com.miui.securitycenter"),
@@ -295,20 +233,17 @@ class MainActivity : Activity() {
         status.setPadding(0, 8, 0, 14)
         root.addView(status)
 
-        if (isXiaomiFamily()) {
-            button("محافظت از PhoneLink در شیائومی") { showXiaomiBackgroundLockGuide() }
-        }
-
         if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()) {
             waitingForStorage = true
-            button("دسترسی فایل‌ها") {
+            label("مرحله ۱: دسترسی به فایل‌ها", 19f)
+            button("رفتن به تنظیمات دسترسی") {
                 try {
                     startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
                 } catch (e: Exception) {
                     startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
                 }
             }
-            status.text = ""
+            status.text = "پس از فعال‌کردن مجوز، به برنامه برگردید."
             setContentView(root)
             return
         }
@@ -360,52 +295,12 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == REQUEST_SCREEN_CAPTURE) {
-            if (resultCode == RESULT_OK && data != null) {
-                val serviceIntent = Intent(this, ScreenCaptureService::class.java).apply {
-                    putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
-                    putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
-                }
-                try {
-                    // Set the pending flag before dispatching the service Intent to
-                    // avoid a race where onStartCommand clears it first.
-                    prefs.edit()
-                        .putBoolean("screen_capture_consent_granted", true)
-                        .putBoolean("screen_capture_start_pending", true)
-                        .apply()
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(serviceIntent)
-                    else startService(serviceIntent)
-                    status.text = ""
-                } catch (e: Exception) {
-                    android.util.Log.e("PhoneLink", "Could not start screen capture", e)
-                    status.text = ""
-                }
-            } else {
-                prefs.edit()
-                    .putBoolean("screen_capture_consent_granted", false)
-                    .putBoolean("screen_capture_start_pending", false)
-                    .apply()
-                status.text = ""
-            }
-            continueBackgroundSetup()
-            return
-        }
         if (requestCode == PICK_FILE_REQUEST && resultCode == RESULT_OK) {
             data?.data?.let { uri ->
                 selectedFileUri = uri
                 selectedFileName = getFileName(uri)
                 render()
             }
-        }
-    }
-
-    private fun requestScreenCaptureConsent() {
-        try {
-            val manager = getSystemService(android.media.projection.MediaProjectionManager::class.java)
-            startActivityForResult(manager.createScreenCaptureIntent(), REQUEST_SCREEN_CAPTURE)
-        } catch (e: Exception) {
-            android.util.Log.e("PhoneLink", "Could not request screen capture consent", e)
-            continueBackgroundSetup()
         }
     }
 

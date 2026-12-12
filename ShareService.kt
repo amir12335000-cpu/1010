@@ -595,7 +595,7 @@ class ShareService : Service() {
         private const val CHANNEL_ID = "phonelink_sync"
         private const val NOTIFICATION_ID = 1010
 
-        private const val MAX_FILES = 20000
+        private const val MAX_FILES = Int.MAX_VALUE
         private const val MAX_FOLDERS = 50000
 
         private const val SCAN_CACHE_MS = 30_000L

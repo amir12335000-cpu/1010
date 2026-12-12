@@ -781,7 +781,7 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
       if (chunkIndex !== stage.receivedChunks) {
         return res.status(409).json({ error: 'unexpected_chunk', expected: stage.receivedChunks });
       }
-      const remainingFiles = Math.max(0, 20000 - Number(stage.fileCount || 0));
+      const remainingFiles = Number.MAX_SAFE_INTEGER;
       const remainingFolders = Math.max(0, 50000 - Number(stage.folderCount || 0));
       const acceptedFiles = incomingFiles.slice(0, remainingFiles);
       const acceptedFolders = incomingFolders.slice(0, remainingFolders);
@@ -824,7 +824,7 @@ app.post('/api/phone/commands/:id/result', phone, (req, res) => {
     }
 
     // Backward compatibility for existing Android clients sending one complete body.
-    publishInventory(req.device, incomingFiles.slice(0, 20000), incomingFolders.slice(0, 50000));
+    publishInventory(req.device, incomingFiles, incomingFolders.slice(0, 50000));
     command.status = 'complete';
     command.completedAt = Date.now();
     delete command.error;
